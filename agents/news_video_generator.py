@@ -64,6 +64,36 @@ KNOWN_PUBLISHERS = {
 }
 
 
+def get_brand_intro_path() -> Optional[Path]:
+    """Resolve the standardized 1080p Elinity brand intro video bumper."""
+    root_dir = Path(__file__).resolve().parent.parent
+    candidates = [
+        root_dir / "assets" / "elinity_brand_intro_1080p.mp4",
+        root_dir / "assets" / "elinity_brand_intro_raw.mp4",
+        root_dir.parent / "news_web" / "public" / "broadcast" / "elinity_brand_intro_1080p.mp4",
+    ]
+    for c in candidates:
+        if c.exists() and c.is_file():
+            return c
+    return None
+
+
+def get_media_duration_seconds(file_path: Path) -> float:
+    """Extract accurate media duration using FFmpeg probe."""
+    try:
+        ff = imageio_ffmpeg.get_ffmpeg_exe()
+        cmd = [ff, "-i", str(file_path)]
+        p = subprocess.run(cmd, stderr=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        for line in p.stderr.splitlines():
+            if "Duration:" in line:
+                parts = line.split("Duration:")[1].split(",")[0].strip().split(":")
+                if len(parts) == 3:
+                    return float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+    except Exception:
+        pass
+    return 10.03
+
+
 def resolve_actual_publisher(source: Optional[str], link: Optional[str]) -> Optional[str]:
     """Resolve legitimate news publisher channel name, completely omitting generic 'RSS'."""
     src = (source or "").strip()
@@ -516,6 +546,21 @@ def generate_headlines_video(
     total_rendered_frames = 0
     current_time_sec = 0.0
 
+    # 3A-0: Prepend Brand Intro if present
+    brand_video = get_brand_intro_path()
+    brand_dur = 0.0
+    if brand_video:
+        brand_dur = get_media_duration_seconds(brand_video)
+        timeline_data.append({
+            "segment": "INTRO BUMPER",
+            "title": "Elinity Animated Brand Signature",
+            "link": "",
+            "start_time": 0.0,
+            "end_time": round(brand_dur, 2),
+        })
+        current_time_sec = round(brand_dur, 2)
+        print(f"🎬 Prepending Elinity Brand Intro Video ({brand_dur:.2f}s) at front of broadcast...")
+
     # 3A: Render Intro Segment
     if intro_segment:
         dur = max(4.0, intro_segment.get("audio_duration", 6.0))
@@ -625,7 +670,10 @@ def generate_headlines_video(
     print(f"📄 Saved WebVTT chapter cues: {webvtt_path}")
 
     # Step 5: Final Audio-Video Muxing with H.264 / AAC and faststart
-    print("📦 Muxing video and audio with faststart for web streaming...")
+    temp_content_mux = str(out_path.parent / "temp_bulletin_content_mux.mp4")
+    target_mux_dest = temp_content_mux if brand_video else str(out_path)
+
+    print("📦 Muxing news bulletin visual slides and audio track...")
     cmd_mux = [
         ff, "-y",
         "-threads", "0",
@@ -633,17 +681,41 @@ def generate_headlines_video(
         "-i", temp_master_audio,
         "-c:v", "libx264",
         "-preset", "fast",
-        "-crf", "24",
+        "-crf", "22",
         "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart",
         "-c:a", "aac",
-        "-b:a", "128k",
+        "-ar", "48000",
+        "-b:a", "192k",
         "-shortest",
-        str(out_path),
+        target_mux_dest,
     ]
     subprocess.run(cmd_mux, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    for tmp in [temp_video, temp_master_audio, concat_audio_list]:
+    if brand_video and os.path.exists(temp_content_mux):
+        print(f"🎬 Prepending Brand Intro Video at front of broadcast ({brand_dur:.2f}s)...")
+        cmd_concat = [
+            ff, "-y",
+            "-threads", "0",
+            "-i", str(brand_video),
+            "-i", temp_content_mux,
+            "-filter_complex", "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]",
+            "-map", "[v]",
+            "-map", "[a]",
+            "-c:v", "libx264",
+            "-preset", "fast",
+            "-crf", "22",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-ar", "48000",
+            "-b:a", "192k",
+            "-movflags", "+faststart",
+            str(out_path),
+        ]
+        subprocess.run(cmd_concat, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if os.path.exists(temp_content_mux):
+            os.remove(temp_content_mux)
+
+    for tmp in [temp_video, temp_master_audio, concat_audio_list, temp_content_mux]:
         if os.path.exists(tmp):
             os.remove(tmp)
 

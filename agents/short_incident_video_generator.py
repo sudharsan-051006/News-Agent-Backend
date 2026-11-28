@@ -43,6 +43,8 @@ BORDER_COLOR = (45, 45, 45)     # #2D2D2D
 
 from agents.news_video_generator import (
     resolve_actual_publisher,
+    get_brand_intro_path,
+    get_media_duration_seconds,
 )
 from agents.image_quality_filter import is_valid_article_photo, BROWSER_HEADERS
 from agents.video_storage import upload_to_google_drive, upload_to_supabase_storage
@@ -401,6 +403,11 @@ def generate_short_incident_video(
 
     import subprocess
     ff = imageio_ffmpeg.get_ffmpeg_exe()
+
+    brand_video = get_brand_intro_path()
+    temp_incident_mux = str(out_dir / f"temp_{clean_slug}_raw.mp4")
+    dest_video = temp_incident_mux if brand_video else final_video_path
+
     cmd = [
         ff, "-y",
         "-threads", str(NUM_CORES),
@@ -414,13 +421,38 @@ def generate_short_incident_video(
         "-tune", "stillimage",
         "-crf", "18",
         "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart",
         "-c:a", "aac",
+        "-ar", "48000",
         "-b:a", "192k",
         "-shortest",
-        final_video_path,
+        dest_video,
     ]
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+
+    if brand_video and os.path.exists(temp_incident_mux):
+        brand_dur = get_media_duration_seconds(brand_video)
+        print(f"🎬 Appending Elinity Brand Signature ({brand_dur:.2f}s) at end of 60s incident short...")
+        cmd_concat = [
+            ff, "-y",
+            "-threads", str(NUM_CORES),
+            "-i", temp_incident_mux,
+            "-i", str(brand_video),
+            "-filter_complex", "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]",
+            "-map", "[v]",
+            "-map", "[a]",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "18",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-ar", "48000",
+            "-b:a", "192k",
+            "-movflags", "+faststart",
+            final_video_path,
+        ]
+        subprocess.run(cmd_concat, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        if os.path.exists(temp_incident_mux):
+            os.remove(temp_incident_mux)
 
     # Cleanup temp slides & concat text
     if os.path.exists(concat_txt):
@@ -430,6 +462,8 @@ def generate_short_incident_video(
             os.remove(s)
     if os.path.exists(audio_path):
         os.remove(audio_path)
+    if os.path.exists(temp_incident_mux):
+        os.remove(temp_incident_mux)
 
     # Step 6: Store in Google Drive via GAS (Primary) with Supabase Fallback
     target_drive = drive_folder or os.getenv("GDRIVE_FOLDER_ID")
