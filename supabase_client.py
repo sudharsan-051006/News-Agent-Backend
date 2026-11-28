@@ -1,8 +1,15 @@
 import os
+from pathlib import Path
 from supabase import create_client
 from dotenv import load_dotenv
 
-load_dotenv()  # 👈 loads .env file
+# Ensure .env is always loaded from the backend directory regardless of cwd
+backend_dir = Path(__file__).resolve().parent
+env_file = backend_dir / ".env"
+if env_file.exists():
+    load_dotenv(dotenv_path=env_file)
+else:
+    load_dotenv()
 
 supabase_url = os.getenv("SUPABASE_URL")
 supabase_key = (

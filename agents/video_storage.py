@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import os
 import sys
+import json
+import re
 import mimetypes
 from datetime import datetime, timezone
 from pathlib import Path
@@ -79,12 +81,154 @@ def upload_to_supabase_storage(
         public_url = supabase.storage.from_(bucket_name).get_public_url(dest_name)
         print(f"✅ Supabase Storage upload complete!")
         print(f"   Streaming URL: {public_url}")
+
+        # Automatically synchronize the public broadcast manifest
+        try:
+            sync_broadcast_manifest(bucket_name)
+        except Exception as sync_err:
+            print(f"⚠️ Note on manifest sync: {sync_err}")
+
         return True, public_url
 
     except Exception as exc:
         err_msg = f"Supabase Storage upload failed: {exc}"
         print(f"❌ {err_msg}")
         return False, err_msg
+
+
+def sync_broadcast_manifest(bucket_name: str = DEFAULT_BUCKET_NAME) -> Optional[dict]:
+    """Scan the Supabase bucket and rebuild broadcast_manifest.json so news_web loads all videos dynamically."""
+    try:
+        items = supabase.storage.from_(bucket_name).list()
+        if not items:
+            return None
+
+        # Build lookup table of timeline JSON files
+        timelines = {
+            it["name"]: supabase.storage.from_(bucket_name).get_public_url(it["name"])
+            for it in items
+            if it.get("name", "").endswith(".json") and "timeline" in it.get("name", "")
+        }
+
+        editions = []
+        for it in items:
+            name = it.get("name", "")
+            if not name.endswith(".mp4"):
+                continue
+
+            size_mb = round((it.get("metadata") or {}).get("size", 0) / (1024 * 1024), 2)
+            video_url = supabase.storage.from_(bucket_name).get_public_url(name)
+            stem = name[:-4]
+
+            category = "top25"
+            badge = "DAILY BROADCAST"
+            title = "Top 25 Daily News Bulletin"
+            subtitle = "National & Global Broadcast • Multi-Source AI Synthesis"
+            summary = "Flagship automated daily news bulletin synthesizing verified global and national headlines with on-screen citations."
+            coverage = "25 Verified Headlines"
+
+            if name.startswith("short_"):
+                category = "shorts"
+                badge = "60-SEC SPOTLIGHT"
+                clean_name = name.replace("short_", "").replace(".mp4", "")
+                clean_name = re.sub(r"_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}[AP]M", "", clean_name)
+                title = clean_name.replace("_", " ").strip().title()
+                subtitle = "60-Second Fast-Paced Incident Spotlight"
+                summary = f"Rapid AI intelligence breakdown covering {title}."
+                coverage = "Focused Incident Analysis"
+            elif "trending" in name:
+                category = "trending"
+                badge = "TRENDING PULSE"
+                title = "Top Trending Stories Bulletin"
+                subtitle = "Viral Velocity & Social Signal Synthesis"
+                summary = "Curated velocity tracking across breaking tech, market shifts, and emerging developments."
+                coverage = "Top Velocity Stories"
+            elif "top5" in name:
+                category = "top25"
+                badge = "TOP 5 RECAP"
+                title = "Top 5 Quick Headlines"
+                subtitle = "Fast 5-Story Executive Summary"
+                summary = "Concise briefing covering the top 5 urgent stories."
+                coverage = "5 Urgent Headlines"
+
+            # Match timeline JSON
+            timeline_url = None
+            if f"{stem}_timeline.json" in timelines:
+                timeline_url = timelines[f"{stem}_timeline.json"]
+            elif category == "top25" and "headlines_timeline.json" in timelines:
+                timeline_url = timelines["headlines_timeline.json"]
+            elif category == "trending" and "trending_timeline.json" in timelines:
+                timeline_url = timelines["trending_timeline.json"]
+
+            # Parse date/time if embedded in filename
+            date_match = re.search(r"(\d{4}-\d{2}-\d{2})_(\d{2}-\d{2}[AP]M)", name)
+            if date_match:
+                d_str, t_str = date_match.groups()
+                t_formatted = t_str.replace("-", ":")
+                published_at = f"{d_str} • {t_formatted}"
+            elif "latest" in name:
+                published_at = "Latest Broadcast Edition"
+            else:
+                published_at = "Recent Broadcast"
+
+            edition_obj = {
+                "id": stem,
+                "filename": name,
+                "categoryKey": category,
+                "label": f"{title} ({published_at})",
+                "badge": badge,
+                "videoUrl": video_url,
+                "timelineUrl": timeline_url,
+                "title": f"{title} ({published_at})" if "latest" not in stem else f"{title} (Latest Edition)",
+                "subtitle": subtitle,
+                "summary": summary,
+                "coverageBadge": coverage,
+                "audioEngine": "Neural Voice Narration (en-IN)",
+                "resolution": "1080p 24fps Full HD",
+                "publishedAt": published_at,
+                "fileSizeMb": size_mb,
+            }
+            editions.append(edition_obj)
+
+        # Prioritize latest flagship broadcasts, then sort by ID descending
+        def sort_priority(e):
+            is_latest = 0 if "latest" in e["id"] else 1
+            cat_order = {"top25": 0, "trending": 1, "shorts": 2}.get(e["categoryKey"], 3)
+            return (is_latest, cat_order, e["id"])
+
+        editions.sort(key=sort_priority)
+
+        manifest = {
+            "version": "1.0",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "cdn_base": f"https://atonkzxonfemlctmtdvo.supabase.co/storage/v1/object/public/{bucket_name}",
+            "total_editions": len(editions),
+            "editions": editions,
+        }
+
+        # Upload manifest to Supabase Storage
+        manifest_bytes = json.dumps(manifest, indent=2).encode("utf-8")
+        supabase.storage.from_(bucket_name).upload(
+            "broadcast_manifest.json",
+            manifest_bytes,
+            file_options={"content-type": "application/json", "upsert": "true"},
+        )
+        print(f"📡 [Manifest Sync] Synced broadcast_manifest.json to Supabase ({len(editions)} editions registered)")
+
+        # Save local copy in news_web if available
+        local_web = Path(__file__).resolve().parent.parent.parent / "news_web" / "public" / "broadcast" / "broadcast_manifest.json"
+        try:
+            local_web.parent.mkdir(parents=True, exist_ok=True)
+            with open(local_web, "wb") as f:
+                f.write(manifest_bytes)
+            print(f"📦 [Manifest Sync] Saved local copy to {local_web}")
+        except Exception:
+            pass
+
+        return manifest
+    except Exception as exc:
+        print(f"⚠️ [Manifest Sync Error]: {exc}")
+        return None
 
 
 def save_video_metadata_to_db(

@@ -246,11 +246,10 @@ def run_pipeline(
             print(f"⚠️ Google Drive upload failed or timed out: {drive_url_or_msg}")
             print(f"🔄 Automatic Fallback: Uploading video to Supabase Storage...")
 
-    # Step 2: Upload to Supabase Storage ONLY if Google Drive failed, or if explicitly forced
-    should_upload_supabase = (not drive_upload_success) or upload_supabase
+    # Step 2: Upload to Supabase Storage for public web player CDN distribution
+    should_upload_supabase = upload_supabase
     if should_upload_supabase:
-        fallback_label = "fallback" if not drive_upload_success and drive_folder else "requested"
-        print(f"📦 [Storage] Uploading to Supabase Storage ({fallback_label} destination: {dest_filename})...")
+        print(f"📦 [Storage] Uploading to Supabase Storage (public CDN destination: {dest_filename})...")
         success, url_or_err = upload_to_supabase_storage(video_file, destination_name=dest_filename)
         if success:
             supabase_url = url_or_err
@@ -320,15 +319,15 @@ def main():
     parser.add_argument("--sarvam-key", type=str, default=None, help="Sarvam AI API key")
     parser.add_argument("--drive-folder", type=str, default=None, help="Google Drive folder link or folder ID")
     parser.add_argument("--output", type=str, default=None, help="Output MP4 file path")
-    parser.add_argument("--upload-supabase", action="store_true", default=False, help="Upload to Supabase Storage (default: False to conserve bucket quota)")
-    parser.add_argument("--no-supabase", action="store_true", default=True, help="Skip uploading to Supabase Storage")
+    parser.add_argument("--upload-supabase", action="store_true", default=True, help="Upload to Supabase Storage for web broadcast player (default: True)")
+    parser.add_argument("--no-supabase", action="store_true", default=False, help="Skip uploading to Supabase Storage")
     parser.add_argument("--voice", type=str, default="en-IN-NeerjaNeural", help="Offline fallback voice")
     parser.add_argument("--audio-engine", type=str, default="model", choices=["auto", "sarvam", "offline", "model"], help="Audio synthesis engine")
     parser.add_argument("--scratch", action="store_true", default=True, help="Purge stale cached images to generate from scratch")
     args = parser.parse_args()
 
-    # Supabase storage disabled by default to prevent exhausting free bucket limits
-    upload_supabase_flag = args.upload_supabase and not args.no_supabase
+    # Supabase storage enabled by default so news_web broadcast player has live CDN streaming URLs
+    upload_supabase_flag = not args.no_supabase
 
     run_pipeline(
         count=args.count,
