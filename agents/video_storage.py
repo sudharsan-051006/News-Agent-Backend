@@ -193,6 +193,7 @@ def sync_broadcast_manifest(bucket_name: str = DEFAULT_BUCKET_NAME) -> Optional[
             edition_obj = {
                 "id": stem,
                 "filename": name,
+                "video_name": name,
                 "categoryKey": category,
                 "label": f"{title} ({published_at})",
                 "badge": badge,
