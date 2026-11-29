@@ -432,12 +432,23 @@ def generate_short_incident_video(
     if brand_video and os.path.exists(temp_incident_mux):
         brand_dur = get_media_duration_seconds(brand_video)
         print(f"🎬 Appending Elinity Brand Signature ({brand_dur:.2f}s) at end of 60s incident short...")
+        concat_filter = (
+            f"[0:v]scale={VIDEO_WIDTH}:{VIDEO_HEIGHT}:force_original_aspect_ratio=decrease,"
+            f"pad={VIDEO_WIDTH}:{VIDEO_HEIGHT}:(ow-iw)/2:(oh-ih)/2,"
+            f"fps=24,setsar=1,format=yuv420p[v0];"
+            f"[1:v]scale={VIDEO_WIDTH}:{VIDEO_HEIGHT}:force_original_aspect_ratio=decrease,"
+            f"pad={VIDEO_WIDTH}:{VIDEO_HEIGHT}:(ow-iw)/2:(oh-ih)/2,"
+            f"fps=24,setsar=1,format=yuv420p[v1];"
+            "[0:a]aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo[a0];"
+            "[1:a]aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo[a1];"
+            "[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]"
+        )
         cmd_concat = [
             ff, "-y",
             "-threads", str(NUM_CORES),
             "-i", temp_incident_mux,
             "-i", str(brand_video),
-            "-filter_complex", "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]",
+            "-filter_complex", concat_filter,
             "-map", "[v]",
             "-map", "[a]",
             "-c:v", "libx264",
@@ -446,11 +457,21 @@ def generate_short_incident_video(
             "-pix_fmt", "yuv420p",
             "-c:a", "aac",
             "-ar", "48000",
+            "-ac", "2",
             "-b:a", "192k",
             "-movflags", "+faststart",
             final_video_path,
         ]
-        subprocess.run(cmd_concat, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        try:
+            subprocess.run(cmd_concat, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
+            print("✅ Successfully appended brand signature to incident short.")
+        except subprocess.CalledProcessError as err:
+            err_output = err.stderr.decode("utf-8", errors="replace") if err.stderr else str(err)
+            print(f"⚠️ Brand signature concatenation failed: {err_output[-300:]}")
+            print("⚠️ Falling back gracefully to master short video without signature...")
+            import shutil
+            shutil.copy2(temp_incident_mux, final_video_path)
+
         if os.path.exists(temp_incident_mux):
             os.remove(temp_incident_mux)
 
