@@ -254,6 +254,8 @@ def run_pipeline(
         if success:
             supabase_url = url_or_err
             print(f"✅ Stored in Supabase: {supabase_url}")
+            # Also upload as latest alias so public broadcast player updates immediately
+            upload_to_supabase_storage(video_file, destination_name=latest_filename)
         else:
             print(f"❌ Supabase Storage upload failed: {url_or_err}")
 
@@ -264,6 +266,8 @@ def run_pipeline(
             )
             if success_json:
                 timeline_cdn_url = json_url_or_err
+                latest_timeline = "trending_timeline.json" if is_trending_mode else "headlines_timeline.json"
+                upload_to_supabase_storage(timeline_json, destination_name=latest_timeline)
 
     # Record metadata in Supabase table for news_web
     if supabase_url:

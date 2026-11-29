@@ -404,7 +404,7 @@ def generate_short_incident_video(
     import subprocess
     ff = imageio_ffmpeg.get_ffmpeg_exe()
 
-    brand_video = get_brand_intro_path()
+    brand_video = get_brand_intro_path(is_short=True, duration_seconds=60.0)
     temp_incident_mux = str(out_dir / f"temp_{clean_slug}_raw.mp4")
     dest_video = temp_incident_mux if brand_video else final_video_path
 
@@ -486,10 +486,18 @@ def generate_short_incident_video(
     if os.path.exists(temp_incident_mux):
         os.remove(temp_incident_mux)
 
-    # Step 6: Store in Google Drive via GAS (Primary) with Supabase Fallback
+    # Step 6: Store immediately in Supabase Storage and sync manifest
+    print(f"📦 [Storage] Storing 60s short in Supabase Storage: {video_filename}...")
+    sb_ok, sb_url = upload_to_supabase_storage(final_video_path, destination_name=video_filename)
+    if sb_ok:
+        supabase_url = sb_url
+        print(f"✅ Stored 60s short in Supabase CDN: {supabase_url}")
+        # Also upload as spotlight_latest.mp4
+        upload_to_supabase_storage(final_video_path, destination_name="spotlight_latest.mp4")
+
+    # Optional: Store in Google Drive via GAS if configured
     target_drive = drive_folder or os.getenv("GDRIVE_FOLDER_ID")
     drive_url = None
-    supabase_url = None
 
     if target_drive:
         success, drive_msg = upload_to_google_drive(
@@ -501,10 +509,7 @@ def generate_short_incident_video(
             drive_url = drive_msg
             print(f"✅ 60s Video uploaded to Google Drive: {video_filename}")
         else:
-            print(f"⚠️ Drive upload failed ({drive_msg}). Falling back to Supabase...")
-            sb_ok, sb_url = upload_to_supabase_storage(final_video_path, destination_name=video_filename)
-            if sb_ok:
-                supabase_url = sb_url
+            print(f"ℹ️ Google Drive upload note: {drive_msg}")
 
     # Copy same-origin to news_web public/broadcast/
     web_broadcast_dir = Path("D:/AI PYTHON PROJECTS/news_web/public/broadcast")

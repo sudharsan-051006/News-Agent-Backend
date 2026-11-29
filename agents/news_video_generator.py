@@ -64,16 +64,40 @@ KNOWN_PUBLISHERS = {
 }
 
 
-def get_brand_intro_path() -> Optional[Path]:
-    """Resolve the standardized 1080p Elinity brand intro video bumper."""
+def get_brand_intro_path(is_short: bool = False, duration_seconds: float = 0.0) -> Optional[Path]:
+    """Resolve Elinity brand intro video bumper:
+    - Shorter intro for shorter videos like 60s shorts: compact <=2MB intro (assets/elinity_intro_shorter_shorts.mp4)
+    - Bigger intro for bigger videos like Top 25 and Trending Stories: 15s broadcast intro (assets/elinity_intro_bigger_broadcast.mp4)
+    """
     root_dir = Path(__file__).resolve().parent.parent
+    assets_dir = root_dir / "assets"
+    web_dir = root_dir.parent / "news_web" / "public" / "broadcast"
+
+    if is_short or (0 < duration_seconds < 300):
+        # Shorter intro for shorter videos like 60s shorts
+        candidates = [
+            assets_dir / "elinity_intro_shorter_shorts.mp4",
+            assets_dir / "elinity_intro_short_2mb.mp4",
+            web_dir / "elinity_intro_shorter_shorts.mp4",
+            assets_dir / "elinity_brand_intro_1080p.mp4",
+        ]
+        for c in candidates:
+            if c.exists() and c.is_file():
+                return c
+
+    # Bigger intro for bigger videos like Top 25 and Trending Stories
     candidates = [
-        root_dir / "assets" / "elinity_brand_intro_1080p.mp4",
-        root_dir / "assets" / "elinity_brand_intro_raw.mp4",
-        root_dir.parent / "news_web" / "public" / "broadcast" / "elinity_brand_intro_1080p.mp4",
+        assets_dir / "elinity_intro_bigger_broadcast.mp4",
+        assets_dir / "elinity_intro_long_broadcast.mp4",
+        web_dir / "elinity_intro_bigger_broadcast.mp4",
+        assets_dir / "elinity_brand_intro_1080p.mp4",
     ]
     for c in candidates:
         if c.exists() and c.is_file():
+            return c
+
+    for c in assets_dir.glob("*.mp4"):
+        if c.is_file():
             return c
     return None
 
@@ -546,8 +570,9 @@ def generate_headlines_video(
     total_rendered_frames = 0
     current_time_sec = 0.0
 
-    # 3A-0: Prepend Brand Intro if present
-    brand_video = get_brand_intro_path()
+    # 3A-0: Prepend Brand Intro based on duration (15s for >5min like Top 25 & Trending; 2MB intro for shorts)
+    est_duration = intro_segment.get("audio_duration", 0) + sum(h.get("audio_duration", 0) for h in headlines) + (outro_segment.get("audio_duration", 0) if outro_segment else 0)
+    brand_video = get_brand_intro_path(is_short=False, duration_seconds=est_duration)
     brand_dur = 0.0
     if brand_video:
         brand_dur = get_media_duration_seconds(brand_video)

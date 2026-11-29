@@ -82,6 +82,31 @@ def upload_to_supabase_storage(
         print(f"✅ Supabase Storage upload complete!")
         print(f"   Streaming URL: {public_url}")
 
+        # Extract and upload 16:9 thumbnail for video
+        if dest_name.endswith(".mp4"):
+            try:
+                import imageio_ffmpeg, subprocess
+                ff = imageio_ffmpeg.get_ffmpeg_exe()
+                stem = Path(dest_name).stem
+                temp_thumb = Path(local_file_path).parent / f"thumb_{stem}.jpg"
+                cmd_thumb = [
+                    ff, "-y", "-ss", "00:00:03", "-i", str(local_file_path),
+                    "-vframes", "1",
+                    "-vf", "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2",
+                    "-q:v", "2", str(temp_thumb)
+                ]
+                subprocess.run(cmd_thumb, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if temp_thumb.exists():
+                    with open(temp_thumb, "rb") as tf:
+                        supabase.storage.from_(bucket_name).upload(
+                            f"thumbnails/{stem}.jpg",
+                            tf.read(),
+                            file_options={"content-type": "image/jpeg", "upsert": "true"},
+                        )
+                    temp_thumb.unlink(missing_ok=True)
+            except Exception as e:
+                pass
+
         # Automatically synchronize the public broadcast manifest
         try:
             sync_broadcast_manifest(bucket_name)
