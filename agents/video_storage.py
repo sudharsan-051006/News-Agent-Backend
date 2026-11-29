@@ -23,6 +23,63 @@ from typing import Any, Dict, Optional, Tuple
 from supabase_client import supabase
 
 DEFAULT_BUCKET_NAME = "news_videos"
+DURATIONS_CACHE_FILE = Path(__file__).resolve().parent.parent / "assets" / "video_durations_cache.json"
+
+
+def probe_media_duration_seconds(file_or_url: Any) -> Optional[float]:
+    """Probe accurate media duration in seconds via FFmpeg from local file or public URL."""
+    try:
+        import imageio_ffmpeg
+        import subprocess
+
+        ff = imageio_ffmpeg.get_ffmpeg_exe()
+        cmd = [ff, "-i", str(file_or_url)]
+        p = subprocess.run(cmd, stderr=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        for line in p.stderr.splitlines():
+            if "Duration:" in line:
+                parts = line.split("Duration:")[1].split(",")[0].strip().split(":")
+                if len(parts) == 3:
+                    h = float(parts[0])
+                    m = float(parts[1])
+                    s = float(parts[2].strip().split()[0])
+                    return h * 3600 + m * 60 + s
+    except Exception:
+        pass
+    return None
+
+
+def format_duration_timestamp(seconds: Optional[float]) -> str:
+    """Convert duration in seconds to MM:SS or HH:MM:SS format."""
+    if not seconds or seconds <= 0:
+        return "00:00"
+    sec_int = int(round(seconds))
+    h = sec_int // 3600
+    m = (sec_int % 3600) // 60
+    s = sec_int % 60
+    if h > 0:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def load_durations_cache() -> Dict[str, float]:
+    """Load cached video durations from disk."""
+    if DURATIONS_CACHE_FILE.exists():
+        try:
+            with open(DURATIONS_CACHE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def save_durations_cache(cache: Dict[str, float]) -> None:
+    """Save cached video durations to disk."""
+    try:
+        DURATIONS_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(DURATIONS_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(cache, f, indent=2)
+    except Exception:
+        pass
 
 
 # =====================================================================
@@ -84,6 +141,17 @@ def upload_to_supabase_storage(
 
         # Extract and upload 16:9 thumbnail for video
         if dest_name.endswith(".mp4"):
+            # Probe and cache exact video duration
+            try:
+                dur_val = probe_media_duration_seconds(local_file_path)
+                if dur_val and dur_val > 0:
+                    dur_cache = load_durations_cache()
+                    dur_cache[dest_name] = round(dur_val, 2)
+                    save_durations_cache(dur_cache)
+                    print(f"⏱️ Exact video duration: {format_duration_timestamp(dur_val)} ({dur_val:.2f}s)")
+            except Exception:
+                pass
+
             try:
                 import imageio_ffmpeg, subprocess
                 ff = imageio_ffmpeg.get_ffmpeg_exe()
@@ -122,11 +190,14 @@ def upload_to_supabase_storage(
 
 
 def sync_broadcast_manifest(bucket_name: str = DEFAULT_BUCKET_NAME) -> Optional[dict]:
-    """Scan the Supabase bucket and rebuild broadcast_manifest.json so news_web loads all videos dynamically."""
+    """Scan the Supabase bucket and rebuild broadcast_manifest.json so news_web loads all videos dynamically with exact media durations."""
     try:
         items = supabase.storage.from_(bucket_name).list()
         if not items:
             return None
+
+        root_dir = Path(__file__).resolve().parent.parent
+        durations_cache = load_durations_cache()
 
         # Build lookup table of timeline JSON files
         timelines = {
@@ -199,18 +270,34 @@ def sync_broadcast_manifest(bucket_name: str = DEFAULT_BUCKET_NAME) -> Optional[
                 published_at = "Recent Broadcast"
                 published_ago = "Today"
 
-            # YouTube-style duration & metadata badges
+            # Dynamic accurate duration resolution:
+            # 1. From durations cache
+            # 2. From local outputs or assets folder
+            # 3. From remote video URL probe via FFmpeg range request
+            dur_sec = durations_cache.get(name)
+            if not dur_sec:
+                local_cand = root_dir / "outputs" / name
+                if not local_cand.exists():
+                    local_cand = root_dir / "assets" / name
+                if local_cand.exists():
+                    dur_sec = probe_media_duration_seconds(local_cand)
+
+            if not dur_sec:
+                dur_sec = probe_media_duration_seconds(video_url)
+
+            if dur_sec and dur_sec > 0:
+                durations_cache[name] = round(dur_sec, 2)
+                duration_str = format_duration_timestamp(dur_sec)
+            else:
+                duration_str = "01:00" if category == "shorts" else ("02:30" if "trending" in name else "06:00")
+
             if category == "shorts":
-                duration_str = "01:00"
                 views_str = "4 Incident Segments"
             elif "trending" in name:
-                duration_str = "04:30"
                 views_str = "10 Trending Topics"
             elif "top5" in name:
-                duration_str = "02:15"
                 views_str = "5 Express Headlines"
             else:
-                duration_str = "10:14"
                 views_str = "25 Verified Headlines"
 
             thumbnail_url = f"https://atonkzxonfemlctmtdvo.supabase.co/storage/v1/object/public/{bucket_name}/thumbnails/{stem}.jpg"
@@ -225,6 +312,7 @@ def sync_broadcast_manifest(bucket_name: str = DEFAULT_BUCKET_NAME) -> Optional[
                 "videoUrl": video_url,
                 "thumbnailUrl": thumbnail_url,
                 "duration": duration_str,
+                "duration_seconds": round(dur_sec, 2) if dur_sec else None,
                 "views": views_str,
                 "publishedAgo": published_ago,
                 "channelName": "Elinity News Network",
@@ -239,6 +327,9 @@ def sync_broadcast_manifest(bucket_name: str = DEFAULT_BUCKET_NAME) -> Optional[
                 "fileSizeMb": size_mb,
             }
             editions.append(edition_obj)
+
+        # Persist updated durations cache
+        save_durations_cache(durations_cache)
 
         # Sort: LATEST NEWS COMES FIRST
         def sort_latest_first(e):
