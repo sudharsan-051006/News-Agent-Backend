@@ -1,0 +1,122 @@
+
+name: Check GitHub Runner Specifications
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/runner-specs.yml'
+
+jobs:
+  inspect-runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: System Information
+        run: |
+          echo "======================================"
+          echo "       GITHUB RUNNER SPECIFICATIONS"
+          echo "======================================"
+
+          echo ""
+          echo "========== RUNNER DETAILS =========="
+          echo "Runner Name: $RUNNER_NAME"
+          echo "Runner OS: $RUNNER_OS"
+          echo "Runner Architecture: $RUNNER_ARCH"
+          echo "GitHub Repository: $GITHUB_REPOSITORY"
+          echo "GitHub Event: $GITHUB_EVENT_NAME"
+
+          echo ""
+          echo "========== OS INFORMATION =========="
+          cat /etc/os-release
+          uname -a
+
+          echo ""
+          echo "========== CPU INFORMATION =========="
+          lscpu
+
+          echo ""
+          echo "CPU Cores Available:"
+          nproc
+
+          echo ""
+          echo "CPU Model:"
+          grep -m1 "model name" /proc/cpuinfo
+
+          echo ""
+          echo "========== RAM INFORMATION =========="
+          free -h
+
+          echo ""
+          echo "RAM DETAILS:"
+          grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo
+
+          echo ""
+          echo "========== MEMORY LIMITS =========="
+          if [ -f /sys/fs/cgroup/memory.max ]; then
+            cat /sys/fs/cgroup/memory.max
+          fi
+
+          if [ -f /sys/fs/cgroup/memory/memory.limit_in_bytes ]; then
+            cat /sys/fs/cgroup/memory/memory.limit_in_bytes
+          fi
+
+          echo ""
+          echo "========== CPU LIMITS =========="
+          if [ -f /sys/fs/cgroup/cpu.max ]; then
+            cat /sys/fs/cgroup/cpu.max
+          fi
+
+          if [ -f /sys/fs/cgroup/cpu/cpu.cfs_quota_us ]; then
+            cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us
+          fi
+
+          echo ""
+          echo "========== DISK INFORMATION =========="
+          df -h
+
+          echo ""
+          echo "========== DISK DETAILS =========="
+          lsblk
+
+          echo ""
+          echo "========== GPU INFORMATION =========="
+          if command -v nvidia-smi >/dev/null 2>&1; then
+            nvidia-smi
+          else
+            echo "No NVIDIA GPU / nvidia-smi available"
+          fi
+
+          echo ""
+          echo "========== GPU PCI DEVICES =========="
+          lspci | grep -Ei 'vga|3d|display' || true
+
+          echo ""
+          echo "========== NETWORK =========="
+          curl -s https://api.ipify.org || true
+          echo ""
+          echo "Network check:"
+          curl -I https://github.com || true
+
+          echo ""
+          echo "========== PYTHON =========="
+          python3 --version
+          python3 -c "import multiprocessing; print('Python CPU count:', multiprocessing.cpu_count())"
+
+          echo ""
+          echo "========== DOCKER =========="
+          docker --version || true
+          docker info 2>/dev/null | head -30 || true
+
+          echo ""
+          echo "========== ENVIRONMENT =========="
+          env | grep -E 'RUNNER_|GITHUB_' | sort || true
+
+          echo ""
+          echo "======================================"
+          echo "       DIAGNOSTICS COMPLETED"
+          echo "======================================"
