@@ -5,7 +5,10 @@ from pathlib import Path
 from difflib import SequenceMatcher
 
 from dotenv import load_dotenv, find_dotenv, dotenv_values
-from groq import Groq
+try:
+    from groq import Groq
+except ImportError:
+    Groq = None
 
 
 # ============================================================
@@ -148,38 +151,99 @@ def _rss_summary_fallback(summary: str, reason: str) -> str:
 # SUMMARY VALIDATION
 # ============================================================
 
-def _validate_summary(result: str) -> str | None:
-    """Accept exactly three lines with 12-20 words each."""
+def _fetch_article_body_text(url: str, max_chars: int = 1800) -> str:
+    """Fetch and extract clean body paragraphs from an article URL for richer LLM context."""
+    if not url or not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        return ""
+    try:
+        import requests
+        from bs4 import BeautifulSoup
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            )
+        }
+        resp = requests.get(url, headers=headers, timeout=5)
+        if resp.status_code != 200:
+            return ""
+        soup = BeautifulSoup(resp.text, "html.parser")
+        for tag in soup(["script", "style", "nav", "footer", "header", "aside", "form", "noscript"]):
+            tag.decompose()
+        paragraphs = []
+        total_len = 0
+        for p in soup.find_all("p"):
+            txt = clean_text(p.get_text(" ", strip=True))
+            if len(txt) < 40:
+                continue
+            paragraphs.append(txt)
+            total_len += len(txt)
+            if total_len >= max_chars:
+                break
+        return " ".join(paragraphs)[:max_chars].strip()
+    except Exception:
+        return ""
 
+
+def _summarize_with_ollama(system_prompt: str, user_prompt: str) -> str:
+    """Fallback to local Ollama (phi or mistral) when Groq is unavailable or fails."""
+    try:
+        import ollama
+        listed = ollama.list()
+        available = [m.get("model", "") or m.get("name", "") for m in listed.get("models", [])]
+        preferred_order = [
+            os.getenv("OLLAMA_SUMMARY_MODEL", "").strip(),
+            "phi:latest",
+            "mistral:latest",
+            os.getenv("OLLAMA_MODEL", "").strip(),
+        ]
+        chosen = None
+        for cand in preferred_order:
+            if cand and any(cand.split(":")[0] in m for m in available):
+                chosen = cand
+                break
+        if not chosen and available:
+            chosen = available[0]
+        if not chosen:
+            return ""
+        res = ollama.chat(
+            model=chosen,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            options={"temperature": 0.3, "num_thread": os.cpu_count() or 4},
+        )
+        return (res.get("message", {}).get("content") or "").strip()
+    except Exception:
+        return ""
+
+
+def _validate_summary(result: str) -> str | None:
+    """Validate AI summary: accept 1 to 5 clean lines/sentences with meaningful length."""
     if not result:
         return None
 
     lines = []
-
     for raw_line in result.splitlines():
-
         line = re.sub(
             r"^\s*(?:[-*•]+|\d+[.)])\s*",
             "",
             raw_line
         ).strip()
-
-        if line:
+        if line and not line.lower().startswith(("here is", "here's", "summary:", "rewritten")):
             lines.append(line)
 
-    if len(lines) != 3:
+    if not lines:
         return None
 
-    for line in lines:
+    # Keep up to 3-4 clean lines, ensuring total word count is reasonable
+    joined = "\n".join(lines[:4])
+    total_words = len(re.findall(r"\b[\w’'-]+\b", joined))
+    if total_words < 12 or total_words > 140:
+        return None
 
-        word_count = len(
-            re.findall(r"\b[\w’'-]+\b", line)
-        )
-
-        if not 12 <= word_count <= 20:
-            return None
-
-    return "\n".join(lines)
+    return joined
 
 
 # ============================================================
@@ -209,56 +273,39 @@ def generate_ai_summary(article: dict) -> str:
         article.get("summary") or ""
     )
 
-    # Check original RSS summary.
-    if not original_summary:
+    # Fetch full article body text for richer LLM context
+    article_body = clean_text(article.get("content") or article.get("full_text") or "")
+    if not article_body and article.get("link"):
+        article_body = _fetch_article_body_text(article.get("link"))
+        if article_body:
+            article["content"] = article_body
 
+    # Check if we have any source text at all
+    if not original_summary and not article_body:
         return _rss_summary_fallback(
             "",
-            "RSS article has no summary"
+            "RSS article has no summary or body text"
         )
 
-    # Read API key.
-    api_key = os.getenv(
-        "GROQ_API_KEY",
-        ""
-    ).strip()
+    source_context = article_body or original_summary
 
-    if not api_key:
-
-        return _rss_summary_fallback(
-            original_summary,
-            "GROQ_API_KEY is missing or empty"
-        )
-
-    # Read exact model from environment.
-    model = os.getenv(
-        "GROQ_MODEL",
-        ""
-    ).strip()
-
-    if not model:
-
-        return _rss_summary_fallback(
-            original_summary,
-            "GROQ_MODEL is missing or empty"
-        )
-
-    # Prompt for Groq.
+    # Prompt for LLM (Groq or Ollama phi/mistral fallback)
+    system_prompt = (
+        "You are a careful news editor. Summarize only "
+        "the supplied article information. Never add "
+        "facts or editorial opinions."
+    )
     prompt = f"""
 Create a genuinely rewritten, factual summary of this news article.
 
 Requirements:
-- Return exactly three separate lines.
+- Return 3 concise separate lines (about 10 to 25 words per line).
 - No heading, numbering or bullet symbols.
-- Each line must contain 12 to 20 words.
 - Line 1: Main event and key actors.
 - Line 2: Important details, figures, location or context.
 - Line 3: Consequence, response or next development, if available.
 - Use different wording and sentence structure from the RSS summary.
-- Do not copy the RSS summary sentence by sentence.
 - Never invent details, causes, quotes, figures or conclusions.
-- Preserve uncertainty and attribution words.
-- Do not speculate when information is unavailable.
 - Use neutral, concise news-writing style.
 
 Article title:
@@ -267,91 +314,69 @@ Article title:
 Original RSS summary:
 {original_summary}
 
+Full article text excerpt:
+{article_body[:1600] if article_body else "Not available"}
+
 Rewritten three-line summary:
 """.strip()
 
-    try:
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    model = os.getenv("GROQ_MODEL", "").strip()
+    validated = None
+    used_engine = None
 
-        client = Groq(
-            api_key=api_key,
-            timeout=GROQ_TIMEOUT_SECONDS,
-            max_retries=1
+    # 1. Try Groq first if configured and package is available
+    if Groq is not None and api_key and model:
+        try:
+            client = Groq(
+                api_key=api_key,
+                timeout=GROQ_TIMEOUT_SECONDS,
+                max_retries=1
+            )
+            response = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.3,
+                max_tokens=260,
+            )
+            result = (response.choices[0].message.content or "").strip()
+            validated = _validate_summary(result)
+            if validated:
+                used_engine = f"Groq ({model})"
+            else:
+                print(f"⚠️ Groq summary validation failed ({model}); trying Ollama (phi/mistral) fallback...")
+        except Exception as exc:
+            print(f"⚠️ Groq summary error ({type(exc).__name__}: {exc}); trying Ollama (phi/mistral) fallback...")
+
+    # 2. Fallback to local Ollama (phi:latest or mistral:latest) if Groq failed or is unconfigured
+    if not validated:
+        ollama_res = _summarize_with_ollama(system_prompt, prompt)
+        validated = _validate_summary(ollama_res)
+        if validated:
+            used_engine = "Ollama (phi/mistral)"
+
+    if not validated:
+        return _rss_summary_fallback(
+            original_summary or source_context[:300],
+            "Both Groq and Ollama fallback failed to produce a valid summary"
         )
 
-        response = client.chat.completions.create(
-
-            model=model,
-
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a careful news editor. Summarize only "
-                        "the supplied article information. Never add "
-                        "facts or editorial opinions."
-                    )
-                },
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ],
-
-            temperature=0.3,
-            max_tokens=220
-        )
-
-        result = (
-            response.choices[0].message.content or ""
-        ).strip()
-
-        # Validate response.
-        validated = _validate_summary(result)
-
-        if not validated:
-
+    # Detect nearly identical RSS summaries
+    source_norm = _normalize_for_compare(original_summary)
+    result_norm = _normalize_for_compare(validated)
+    if source_norm and result_norm:
+        similarity = SequenceMatcher(None, source_norm, result_norm).ratio()
+        if similarity >= 0.92 and not article_body:
             return _rss_summary_fallback(
                 original_summary,
-                "Groq returned an empty or incorrectly formatted summary"
+                "AI output was almost identical to the RSS summary"
             )
 
-        # Detect nearly identical RSS summaries.
-        source_norm = _normalize_for_compare(
-            original_summary
-        )
-
-        result_norm = _normalize_for_compare(
-            validated
-        )
-
-        if source_norm and result_norm:
-
-            similarity = SequenceMatcher(
-                None,
-                source_norm,
-                result_norm
-            ).ratio()
-
-            if similarity >= 0.92:
-
-                return _rss_summary_fallback(
-                    original_summary,
-                    "Groq output was almost identical to the RSS summary"
-                )
-
-        print(
-            f"✅ Groq summary generated using model {model}: "
-            f"{title[:80]}"
-        )
-
-        return validated
-
-    except Exception as exc:
-
-        return _rss_summary_fallback(
-            original_summary,
-            f"{type(exc).__name__}: {exc}"
-        )
+    print(f"✅ Summary generated using {used_engine}: {title[:80]}")
+    return validated
 
 
 # ============================================================

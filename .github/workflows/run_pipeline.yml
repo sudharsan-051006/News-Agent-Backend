@@ -64,6 +64,19 @@ jobs:
           echo "GROQ_MODEL: Configured"
 
       # ------------------------------------------
+      # INSTALL OLLAMA + PHI FALLBACK MODEL
+      # ------------------------------------------
+      - name: Install & Start Ollama (phi fallback)
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          ollama serve > ollama.log 2>&1 &
+          until curl -s http://localhost:11434/api/tags > /dev/null; do
+            echo "Waiting for Ollama..."
+            sleep 2
+          done
+          ollama pull phi || true
+
+      # ------------------------------------------
       # RUN NEWS PIPELINE
       # ------------------------------------------
       - name: Run pipeline
@@ -78,6 +91,7 @@ jobs:
 
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GROQ_MODEL: ${{ vars.GROQ_MODEL || secrets.GROQ_MODEL }}
+          OLLAMA_SUMMARY_MODEL: 'phi:latest'
 
         run: |
           python pipeline.py
