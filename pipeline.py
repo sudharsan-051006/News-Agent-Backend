@@ -24,6 +24,10 @@ from storage import (
 from agents.news_collector import fetch_from_rss_sources
 from agents.headline_generator import generate_headline, generate_ai_summary
 from agents.email_sender import send_email
+from agents.ai_categorizer_ranker import (
+    reclassify_local_and_geopolitics,
+    rank_processed_by_importance,
+)
 
 
 # ==================== TEST CONFIGURATION ====================
@@ -127,6 +131,11 @@ def build_news_cache():
     if not processed:
         print("⚠️ No public articles completed AI processing; preserving existing cache.")
         return 0, categories
+
+    # Re-classify mixed local/geopolitics RSS articles and rank each category by AI importance
+    processed = reclassify_local_and_geopolitics(processed)
+    processed = rank_processed_by_importance(processed)
+    categories = sorted({str(art.get("category") or "General").strip() for art, _, _ in processed})
 
     # Clear only after successful collection and processing.
     try:

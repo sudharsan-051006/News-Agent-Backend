@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional
 from supabase_client import supabase
 from agents.image_quality_filter import fetch_and_validate_image
 from agents.news_video_generator import resolve_actual_publisher
+from agents.ai_deduplicator import ai_deduplicate_and_merge_headlines
 
 BROWSER_HEADERS = {
     "User-Agent": (
@@ -148,7 +149,7 @@ def get_top_headlines(
     if categories:
         query = query.in_("category", categories)
 
-    res = query.order("published_at", desc=True).limit(200).execute()
+    res = query.order("id", desc=False).limit(200).execute()
     raw_articles = res.data or []
 
     if not raw_articles:
@@ -157,7 +158,7 @@ def get_top_headlines(
 
     print(f"📦 Retrieved {len(raw_articles)} candidate articles from Supabase.")
 
-    # Group articles by category
+    # Group candidate articles by category
     by_category = defaultdict(list)
     for a in raw_articles:
         cat = (a.get("category") or "general").lower()
@@ -166,100 +167,60 @@ def get_top_headlines(
     cat_list = sorted(by_category.keys())
     print(f"📂 Available categories ({len(cat_list)}): {cat_list}")
 
-    # Calculate quota per category to achieve target_count
-    per_cat_quota = max(1, target_count // len(cat_list)) if cat_list else target_count
+    # Build a verified candidate pool across all categories (dynamic quota per category)
+    per_cat_target = max(3, (target_count // max(1, len(cat_list))) + 2)
+    verified_candidates = []
+    seen_urls = set()
+    images_dir = ROOT_DIR / "outputs" / "verified_images"
+    images_dir.mkdir(parents=True, exist_ok=True)
 
-    curated = []
-    seen_titles = set()
-
-    # Round-robin selection across categories
     for cat in cat_list:
-        cat_articles = by_category[cat]
-        added_for_cat = 0
-
-        for art in cat_articles:
-            if added_for_cat >= per_cat_quota:
+        cat_verified = 0
+        for art in by_category[cat]:
+            if cat_verified >= per_cat_target:
                 break
 
-            title = _clean_headline(art.get("ai_headline") or art.get("original_title") or "")
-            title_key = title.lower()[:40]
-            if title_key in seen_titles:
+            img_url = art.get("image_url")
+            if not img_url or img_url in seen_urls:
                 continue
 
-            img_url = art.get("image_url")
             img_arr = None
             if verify_images:
                 valid_photo, img_arr, reason = fetch_and_validate_image(img_url, min_width=350, min_height=200)
                 if not valid_photo or img_arr is None:
-                    # Skip channel logos, icons, placeholders, or tiny thumbnails
                     continue
 
-            seen_titles.add(title_key)
-            narration = _create_narration_script(art)
-
-            # Save the exact downloaded and verified image to disk
-            images_dir = ROOT_DIR / "outputs" / "verified_images"
-            images_dir.mkdir(parents=True, exist_ok=True)
+            seen_urls.add(img_url)
+            title = _clean_headline(art.get("ai_headline") or art.get("original_title") or "")
             url_hash = hashlib.md5((img_url or "").encode()).hexdigest()[:8]
-            saved_img_path = str(images_dir / f"art_{len(curated)+1:02d}_{url_hash}.jpg")
+            saved_img_path = str(images_dir / f"cand_{len(verified_candidates)+1:02d}_{url_hash}.jpg")
             if img_arr is not None:
                 cv2.imwrite(saved_img_path, img_arr)
 
-            curated.append({
-                "index": len(curated) + 1,
+            verified_candidates.append({
+                "id": art.get("id"),
                 "category": (art.get("category") or "General").upper(),
                 "headline": title,
                 "original_title": art.get("original_title"),
                 "ai_summary": art.get("ai_summary") or "",
-                "narration_script": narration,
+                "narration_script": _create_narration_script(art),
                 "image_url": img_url,
                 "image_path": saved_img_path if img_arr is not None else None,
                 "source": resolve_actual_publisher(art.get("source"), art.get("link")) or "",
                 "published_at": art.get("published_at"),
                 "link": art.get("link"),
             })
-            added_for_cat += 1
+            cat_verified += 1
 
-    # If still below target_count, fill remaining slots with any verified articles
-    if len(curated) < target_count:
-        for cat in cat_list:
-            for art in by_category[cat]:
-                if len(curated) >= target_count:
-                    break
+    print(f"📸 Verified photography for {len(verified_candidates)} candidate stories.")
 
-                title = _clean_headline(art.get("ai_headline") or art.get("original_title") or "")
-                title_key = title.lower()[:40]
-                if title_key in seen_titles:
-                    continue
-
-                img_url = art.get("image_url")
-                img_arr = None
-                if verify_images:
-                    valid_photo, img_arr, reason = fetch_and_validate_image(img_url, min_width=350, min_height=200)
-                    if not valid_photo or img_arr is None:
-                        continue
-
-                seen_titles.add(title_key)
-                images_dir = ROOT_DIR / "outputs" / "verified_images"
-                images_dir.mkdir(parents=True, exist_ok=True)
-                url_hash = hashlib.md5((img_url or "").encode()).hexdigest()[:8]
-                saved_img_path = str(images_dir / f"art_{len(curated)+1:02d}_{url_hash}.jpg")
-                if img_arr is not None:
-                    cv2.imwrite(saved_img_path, img_arr)
-
-                curated.append({
-                    "index": len(curated) + 1,
-                    "category": (art.get("category") or "General").upper(),
-                    "headline": title,
-                    "original_title": art.get("original_title"),
-                    "ai_summary": art.get("ai_summary") or "",
-                    "narration_script": _create_narration_script(art),
-                    "image_url": img_url,
-                    "image_path": saved_img_path if img_arr is not None else None,
-                    "source": resolve_actual_publisher(art.get("source"), art.get("link")) or "",
-                    "published_at": art.get("published_at"),
-                    "link": art.get("link"),
-                })
+    # Apply AI Semantic Deduplication & Merging:
+    # Merges duplicate reports (e.g. Ind vs NZ from multiple sources) into ONE headline and ONE QR code,
+    # and groups articles by category so "same content articles come at once".
+    curated = ai_deduplicate_and_merge_headlines(
+        verified_candidates,
+        target_count=target_count,
+    )
 
     # Renumber indices 1..len(curated) and apply varied broadcast connectors
     curated = curated[:target_count]
@@ -267,7 +228,7 @@ def get_top_headlines(
         item["index"] = idx
         item["narration_script"] = _create_narration_script(item, index=idx)
 
-    print(f"✅ Successfully curated {len(curated)} top headlines across {len(cat_list)} categories.")
+    print(f"✅ Successfully curated {len(curated)} top headlines across categories (grouped by topic).")
     return curated
 
 

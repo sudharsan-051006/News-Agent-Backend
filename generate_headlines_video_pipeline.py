@@ -216,6 +216,7 @@ def run_pipeline(
     supabase_url = None
     timeline_cdn_url = None
     drive_url = None
+    drive_folder = drive_folder or os.getenv("GDRIVE_FOLDER_ID") or os.getenv("GDRIVE_APPS_SCRIPT_URL")
 
     # Format human-readable date and time for video naming (IST)
     ist = timezone(timedelta(hours=5, minutes=30))

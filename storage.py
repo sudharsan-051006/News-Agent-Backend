@@ -293,6 +293,7 @@ def get_news_from_user_sources(user_id):
                 .select(CACHE_COLUMNS)
                 .eq("source", rss_url)
                 .eq("category", category)
+                .order("id", desc=False)
                 .execute()
             )
         else:
@@ -302,6 +303,7 @@ def get_news_from_user_sources(user_id):
                 .eq("owner_id", user_id)
                 .eq("source", rss_url)
                 .eq("category", category)
+                .order("id", desc=False)
                 .execute()
             )
 
@@ -326,6 +328,7 @@ def get_cached_news_for_categories(categories):
         supabase.table("news_cache")
         .select(CACHE_COLUMNS)
         .in_("category", categories)
+        .order("id", desc=False)
         .execute()
     )
     return _rows(response)

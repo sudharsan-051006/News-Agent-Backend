@@ -1,0 +1,107 @@
+name: Generate Hourly AI News Shorts Video
+
+on:
+  schedule:
+    # Runs every hour at minute 0 (24 times a day)
+    - cron: '0 * * * *'
+
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: 'Number of short videos to produce'
+        required: false
+        default: '1'
+      min_velocity:
+        description: 'Minimum velocity threshold for incident selection'
+        required: false
+        default: '1.2'
+      force:
+        description: 'Force generate even if already covered'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: news-backend-pipeline
+  cancel-in-progress: false
+
+jobs:
+  render-news-short:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: 'pip'
+
+      - name: Optimize Runner Multithreading Environment
+        run: |
+          CORES=$(nproc)
+          echo "CORES=$CORES" >> $GITHUB_ENV
+          echo "OMP_NUM_THREADS=$CORES" >> $GITHUB_ENV
+          echo "OPENBLAS_NUM_THREADS=$CORES" >> $GITHUB_ENV
+          echo "MKL_NUM_THREADS=$CORES" >> $GITHUB_ENV
+          echo "NUMEXPR_NUM_THREADS=$CORES" >> $GITHUB_ENV
+          echo "PYTHONUNBUFFERED=1" >> $GITHUB_ENV
+          echo "Configured runner environment with all $CORES CPU cores."
+
+      - name: Install System Libraries & Fonts (FFmpeg, TrueType Fonts)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg fonts-liberation fonts-dejavu fonts-freefont-ttf
+
+      - name: Install Python Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install & Start Ollama Background Daemon
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          OLLAMA_NUM_PARALLEL=$CORES OLLAMA_MAX_LOADED_MODELS=2 OLLAMA_FLASH_ATTENTION=1 ollama serve > ollama.log 2>&1 &
+          until curl -s http://localhost:11434/api/tags > /dev/null; do
+            echo "Waiting for Ollama to initialize..."
+            sleep 2
+          done
+          echo "Pulling lightweight CPU-optimized LLM model (llama3.2:3b)..."
+          ollama pull llama3.2:3b
+          echo "Pulling mistral:latest for broadcast scriptwriter..."
+          ollama pull mistral || true
+          echo "Ollama is ready."
+
+      - name: Generate 60-Second News Short Spotlight Video
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY || secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL || secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL || secrets.NEON_DATABASE_URL }}
+          GDRIVE_APPS_SCRIPT_URL: ${{ secrets.GDRIVE_APPS_SCRIPT_URL }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+          OLLAMA_MODEL: 'llama3.2:3b'
+        run: |
+          FORCE_FLAG=""
+          if [ "${{ github.event.inputs.force }}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          python run_incident_spotlight_pipeline.py \
+            --limit ${{ github.event.inputs.limit || '1' }} \
+            --min-velocity ${{ github.event.inputs.min_velocity || '1.2' }} \
+            $FORCE_FLAG
+
+      - name: Archive Generated Short Video Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: news-shorts-${{ github.run_id }}
+          path: |
+            outputs/shorts/*.mp4
+            outputs/shorts/*.json
+            outputs/shorts/*.vtt
+            outputs/*.mp4
+          retention-days: 2

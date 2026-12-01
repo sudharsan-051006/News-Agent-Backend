@@ -189,9 +189,86 @@ def upload_to_supabase_storage(
         return False, err_msg
 
 
+def cleanup_older_storage_videos(
+    bucket_name: str = DEFAULT_BUCKET_NAME,
+    max_age_days: int = 2,
+) -> List[str]:
+    """Prune video and timeline files older than max_age_days (default: 2 days) from Supabase Storage.
+
+    Preserves:
+    - broadcast_manifest.json
+    - *_latest.mp4, *_latest.json, *_latest.vtt
+    - elinity_brand_intro*
+    - folders (interactions, thumbnails)
+
+    Returns:
+        List of deleted file names.
+    """
+    deleted_files = []
+    try:
+        items = supabase.storage.from_(bucket_name).list()
+        if not items:
+            return []
+
+        now_utc = datetime.now(timezone.utc)
+        cutoff_seconds = max_age_days * 86400
+
+        # Protected patterns that must NEVER be deleted
+        protected_exact = {"broadcast_manifest.json", "interactions", "thumbnails"}
+
+        files_to_remove = []
+        for it in items:
+            name = it.get("name", "")
+            if not name or name in protected_exact:
+                continue
+            if "_latest." in name or name.startswith("elinity_brand_intro"):
+                continue
+
+            # Determine age from created_at metadata or filename
+            file_age_seconds = None
+            created_at_str = it.get("created_at") or it.get("updated_at")
+            if created_at_str:
+                try:
+                    c_dt = datetime.fromisoformat(created_at_str.replace("Z", "+00:00"))
+                    file_age_seconds = (now_utc - c_dt).total_seconds()
+                except Exception:
+                    pass
+
+            # Fallback: extract date from filename (e.g. 20261128 or 2026-11-28)
+            if file_age_seconds is None:
+                m = re.search(r"(\d{4})[-_]?(\d{2})[-_]?(\d{2})", name)
+                if m:
+                    try:
+                        f_dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc)
+                        file_age_seconds = (now_utc - f_dt).total_seconds()
+                    except Exception:
+                        pass
+
+            if file_age_seconds is not None and file_age_seconds > cutoff_seconds:
+                files_to_remove.append(name)
+
+        if files_to_remove:
+            print(f"🧹 [Retention Policy] Purging {len(files_to_remove)} file(s) older than {max_age_days} days from Supabase '{bucket_name}'...")
+            for f_name in files_to_remove:
+                try:
+                    supabase.storage.from_(bucket_name).remove([f_name])
+                    deleted_files.append(f_name)
+                    print(f"   🗑️ Removed: {f_name}")
+                except Exception as del_err:
+                    print(f"   ⚠️ Could not delete {f_name}: {del_err}")
+
+    except Exception as exc:
+        print(f"⚠️ [Retention Policy Error]: {exc}")
+
+    return deleted_files
+
+
 def sync_broadcast_manifest(bucket_name: str = DEFAULT_BUCKET_NAME) -> Optional[dict]:
     """Scan the Supabase bucket and rebuild broadcast_manifest.json so news_web loads all videos dynamically with exact media durations."""
     try:
+        # First enforce the 2-day retention policy to keep storage tidy
+        cleanup_older_storage_videos(bucket_name=bucket_name, max_age_days=2)
+
         items = supabase.storage.from_(bucket_name).list()
         if not items:
             return None

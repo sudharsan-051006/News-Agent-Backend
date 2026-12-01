@@ -43,7 +43,7 @@ def run_spotlight_pipeline(
     start_time = time.time()
     out_dir = Path(output_dir) if output_dir else (ROOT_DIR / "outputs" / "shorts")
     out_dir.mkdir(parents=True, exist_ok=True)
-    target_drive = drive_folder or os.getenv("GDRIVE_FOLDER_ID")
+    target_drive = drive_folder or os.getenv("GDRIVE_FOLDER_ID") or os.getenv("GDRIVE_APPS_SCRIPT_URL")
 
     print("\n" + "=" * 70)
     print("      ELINITY NEWS NETWORK: AUTONOMOUS INCIDENT SPOTLIGHT PIPELINE")
