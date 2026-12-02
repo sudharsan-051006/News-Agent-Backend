@@ -185,8 +185,15 @@ def _fetch_article_body_text(url: str, max_chars: int = 1800) -> str:
         return ""
 
 
+_OLLAMA_FALLBACK_COUNT = 0
+_MAX_OLLAMA_FALLBACKS_CI = int(os.getenv("MAX_OLLAMA_FALLBACKS_CI", "12"))
+
+
 def _summarize_with_ollama(system_prompt: str, user_prompt: str) -> str:
     """Fallback to local Ollama (phi or mistral) when Groq is unavailable or fails."""
+    global _OLLAMA_FALLBACK_COUNT
+    if os.getenv("GITHUB_ACTIONS", "").lower() == "true" and _OLLAMA_FALLBACK_COUNT >= _MAX_OLLAMA_FALLBACKS_CI:
+        return ""
     try:
         import ollama
         listed = ollama.list()
@@ -206,6 +213,7 @@ def _summarize_with_ollama(system_prompt: str, user_prompt: str) -> str:
             chosen = available[0]
         if not chosen:
             return ""
+        _OLLAMA_FALLBACK_COUNT += 1
         res = ollama.chat(
             model=chosen,
             messages=[
@@ -328,31 +336,39 @@ Rewritten three-line summary:
     validated = None
     used_engine = None
 
-    # 1. Try Groq first if configured and package is available
+    # 1. Try Groq first if configured and package is available (with brief 429 pacing)
     if Groq is not None and api_key and model:
-        try:
-            client = Groq(
-                api_key=api_key,
-                timeout=GROQ_TIMEOUT_SECONDS,
-                max_retries=1
-            )
-            response = client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=0.3,
-                max_tokens=260,
-            )
-            result = (response.choices[0].message.content or "").strip()
-            validated = _validate_summary(result)
-            if validated:
-                used_engine = f"Groq ({model})"
-            else:
-                print(f"⚠️ Groq summary validation failed ({model}); trying Ollama (phi/mistral) fallback...")
-        except Exception as exc:
-            print(f"⚠️ Groq summary error ({type(exc).__name__}: {exc}); trying Ollama (phi/mistral) fallback...")
+        import time
+        for attempt in range(2):
+            try:
+                client = Groq(
+                    api_key=api_key,
+                    timeout=GROQ_TIMEOUT_SECONDS,
+                    max_retries=1
+                )
+                response = client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": prompt},
+                    ],
+                    temperature=0.3,
+                    max_tokens=260,
+                )
+                result = (response.choices[0].message.content or "").strip()
+                validated = _validate_summary(result)
+                if validated:
+                    used_engine = f"Groq ({model})"
+                else:
+                    print(f"⚠️ Groq summary validation failed ({model}); trying Ollama (phi/mistral) fallback...")
+                break
+            except Exception as exc:
+                err_txt = str(exc).lower()
+                if attempt == 0 and ("429" in err_txt or "rate" in err_txt):
+                    time.sleep(2.5)
+                    continue
+                print(f"⚠️ Groq summary error ({type(exc).__name__}: {exc}); trying Ollama (phi/mistral) fallback...")
+                break
 
     # 2. Fallback to local Ollama (phi:latest or mistral:latest) if Groq failed or is unconfigured
     if not validated:

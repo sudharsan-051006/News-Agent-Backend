@@ -75,26 +75,49 @@ def _unique_source_pairs(sources):
     return list(result.values())
 
 
+_SUMMARY_CACHE = {}
+
+
+def _process_single_article(args):
+    article, label = args
+    title = str(article.get("title") or article.get("original_title") or "Untitled")[:90]
+    image_url = _valid_http_url(article.get("image_url"))
+    print(f"🖼️ {label} IMAGE: {'FOUND' if image_url else 'NULL/INVALID'} | {title}")
+    if image_url:
+        print(f"   URL: {image_url}")
+
+    link_key = str(article.get("link") or "").strip()
+    if link_key and link_key in _SUMMARY_CACHE:
+        headline, summary = _SUMMARY_CACHE[link_key]
+        return (article, headline, summary)
+
+    try:
+        headline = generate_headline(article)
+        summary = generate_ai_summary(article)
+        if link_key:
+            _SUMMARY_CACHE[link_key] = (headline, summary)
+        return (article, headline, summary)
+    except Exception as exc:
+        print(
+            f"❌ {label} AI processing failed for {title}: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        return None
+
+
 def _process_articles(articles, label):
-    """Generate AI headline/summary for each collected article."""
+    """Generate AI headline/summary for each collected article in parallel."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    items = [(article, label) for article in (articles or [])]
+    if not items:
+        return []
+
     processed = []
-
-    for article in articles or []:
-        title = str(article.get("title") or article.get("original_title") or "Untitled")[:90]
-        image_url = _valid_http_url(article.get("image_url"))
-        print(f"🖼️ {label} IMAGE: {'FOUND' if image_url else 'NULL/INVALID'} | {title}")
-        if image_url:
-            print(f"   URL: {image_url}")
-
-        try:
-            headline = generate_headline(article)
-            summary = generate_ai_summary(article)
-            processed.append((article, headline, summary))
-        except Exception as exc:
-            print(
-                f"❌ {label} AI processing failed for {title}: "
-                f"{type(exc).__name__}: {exc}"
-            )
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for res in pool.map(_process_single_article, items):
+            if res is not None:
+                processed.append(res)
 
     return processed
 

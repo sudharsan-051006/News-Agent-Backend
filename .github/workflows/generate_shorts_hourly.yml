@@ -22,7 +22,7 @@ on:
         default: false
 
 concurrency:
-  group: news-backend-pipeline
+  group: news-video-pipeline
   cancel-in-progress: false
 
 jobs:
