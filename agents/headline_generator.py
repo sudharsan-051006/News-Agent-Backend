@@ -224,8 +224,11 @@ def _validate_summary(result: str) -> str | None:
     if not result:
         return None
 
+    # Strip <think>...</think> blocks if a reasoning model (e.g. DeepSeek/Qwen on Groq) emits them
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", result, flags=re.IGNORECASE).strip()
+
     lines = []
-    for raw_line in result.splitlines():
+    for raw_line in cleaned.splitlines():
         line = re.sub(
             r"^\s*(?:[-*•]+|\d+[.)])\s*",
             "",
