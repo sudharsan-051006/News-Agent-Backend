@@ -28,6 +28,7 @@ from agents.ai_categorizer_ranker import (
     reclassify_local_and_geopolitics,
     rank_processed_by_importance,
 )
+from agents.user_interest_ranker import rank_headlines_for_user
 
 
 # ==================== TEST CONFIGURATION ====================
@@ -358,6 +359,8 @@ def run_pipeline():
             print(f"⚠️ No cached articles matched selected sources for {email}.")
             skipped += 1
             continue
+
+        headlines = rank_headlines_for_user(user_id, headlines)
 
         try:
             send_email(to_email=email, headlines=headlines)
