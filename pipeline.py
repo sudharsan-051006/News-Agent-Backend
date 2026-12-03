@@ -22,7 +22,7 @@ from storage import (
     get_cached_news_for_categories,
 )
 from agents.news_collector import fetch_from_rss_sources
-from agents.headline_generator import generate_headline, generate_ai_summary
+from agents.headline_generator import generate_headline, generate_ai_summary, batch_generate_ai_summaries
 from agents.email_sender import send_email
 from agents.ai_categorizer_ranker import (
     reclassify_local_and_geopolitics,
@@ -76,50 +76,75 @@ def _unique_source_pairs(sources):
 
 
 _SUMMARY_CACHE = {}
+_DB_CACHE_SEEDED = False
 
 
-def _process_single_article(args):
-    article, label = args
-    title = str(article.get("title") or article.get("original_title") or "Untitled")[:90]
-    image_url = _valid_http_url(article.get("image_url"))
-    print(f"🖼️ {label} IMAGE: {'FOUND' if image_url else 'NULL/INVALID'} | {title}")
-    if image_url:
-        print(f"   URL: {image_url}")
-
-    link_key = str(article.get("link") or "").strip()
-    if link_key and link_key in _SUMMARY_CACHE:
-        headline, summary = _SUMMARY_CACHE[link_key]
-        return (article, headline, summary)
-
+def _seed_summary_cache_from_db():
+    """Pre-load existing summaries from news_cache so unchanged RSS links are reused."""
+    global _DB_CACHE_SEEDED
+    if _DB_CACHE_SEEDED:
+        return
+    _DB_CACHE_SEEDED = True
     try:
-        headline = generate_headline(article)
-        summary = generate_ai_summary(article)
-        if link_key:
-            _SUMMARY_CACHE[link_key] = (headline, summary)
-        return (article, headline, summary)
-    except Exception as exc:
-        print(
-            f"❌ {label} AI processing failed for {title}: "
-            f"{type(exc).__name__}: {exc}"
+        from supabase_client import supabase
+        rows = (
+            supabase.table("news_cache")
+            .select("link, ai_headline, ai_summary")
+            .limit(300)
+            .execute()
+            .data
+            or []
         )
-        return None
+        for r in rows:
+            lk = str(r.get("link") or "").strip()
+            hl = str(r.get("ai_headline") or "").strip()
+            sm = str(r.get("ai_summary") or "").strip()
+            if lk and sm:
+                _SUMMARY_CACHE[lk] = (hl, sm)
+        if _SUMMARY_CACHE:
+            print(f"⚡ [Incremental Cache] Reusing {len(_SUMMARY_CACHE)} existing article summaries from news_cache.")
+    except Exception:
+        pass
 
 
 def _process_articles(articles, label):
-    """Generate AI headline/summary for each collected article in parallel."""
-    from concurrent.futures import ThreadPoolExecutor
+    """Generate AI headline/summary using incremental cache reuse + batch summarization."""
+    _seed_summary_cache_from_db()
 
-    items = [(article, label) for article in (articles or [])]
+    items = list(articles or [])
     if not items:
         return []
 
-    processed = []
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for res in pool.map(_process_single_article, items):
-            if res is not None:
-                processed.append(res)
+    results = [None] * len(items)
+    uncached_indices = []
+    uncached_articles = []
 
-    return processed
+    for idx, article in enumerate(items):
+        title = str(article.get("title") or article.get("original_title") or "Untitled")[:90]
+        image_url = _valid_http_url(article.get("image_url"))
+        print(f"🖼️ {label} IMAGE: {'FOUND' if image_url else 'NULL/INVALID'} | {title}")
+        if image_url:
+            print(f"   URL: {image_url}")
+
+        link_key = str(article.get("link") or "").strip()
+        if link_key and link_key in _SUMMARY_CACHE:
+            hl, sm = _SUMMARY_CACHE[link_key]
+            results[idx] = (article, hl or generate_headline(article), sm)
+        else:
+            uncached_indices.append(idx)
+            uncached_articles.append(article)
+
+    if uncached_articles:
+        print(f"🧠 [{label}] Batch-summarizing {len(uncached_articles)} new articles (reused {len(items) - len(uncached_articles)} cached)...")
+        batch_summaries = batch_generate_ai_summaries(uncached_articles, batch_size=8)
+        for idx, article, summary in zip(uncached_indices, uncached_articles, batch_summaries):
+            headline = generate_headline(article)
+            link_key = str(article.get("link") or "").strip()
+            if link_key and summary:
+                _SUMMARY_CACHE[link_key] = (headline, summary)
+            results[idx] = (article, headline, summary)
+
+    return [r for r in results if r is not None]
 
 
 def build_news_cache():

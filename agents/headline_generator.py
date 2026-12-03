@@ -185,15 +185,8 @@ def _fetch_article_body_text(url: str, max_chars: int = 1800) -> str:
         return ""
 
 
-_OLLAMA_FALLBACK_COUNT = 0
-_MAX_OLLAMA_FALLBACKS_CI = int(os.getenv("MAX_OLLAMA_FALLBACKS_CI", "12"))
-
-
-def _summarize_with_ollama(system_prompt: str, user_prompt: str) -> str:
-    """Fallback to local Ollama (phi or mistral) when Groq is unavailable or fails."""
-    global _OLLAMA_FALLBACK_COUNT
-    if os.getenv("GITHUB_ACTIONS", "").lower() == "true" and _OLLAMA_FALLBACK_COUNT >= _MAX_OLLAMA_FALLBACKS_CI:
-        return ""
+def _summarize_with_ollama(system_prompt: str, user_prompt: str, json_mode: bool = False) -> str:
+    """Run local Ollama (phi or mistral) as primary summarizer."""
     try:
         import ollama
         listed = ollama.list()
@@ -213,15 +206,17 @@ def _summarize_with_ollama(system_prompt: str, user_prompt: str) -> str:
             chosen = available[0]
         if not chosen:
             return ""
-        _OLLAMA_FALLBACK_COUNT += 1
-        res = ollama.chat(
-            model=chosen,
-            messages=[
+        kwargs = {
+            "model": chosen,
+            "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            options={"temperature": 0.3, "num_thread": os.cpu_count() or 4},
-        )
+            "options": {"temperature": 0.3, "num_thread": os.cpu_count() or 4},
+        }
+        if json_mode:
+            kwargs["format"] = "json"
+        res = ollama.chat(**kwargs)
         return (res.get("message", {}).get("content") or "").strip()
     except Exception:
         return ""
@@ -284,9 +279,9 @@ def generate_ai_summary(article: dict) -> str:
         article.get("summary") or ""
     )
 
-    # Fetch full article body text for richer LLM context
+    # Fetch full article body text only when RSS summary is short (< 200 chars)
     article_body = clean_text(article.get("content") or article.get("full_text") or "")
-    if not article_body and article.get("link"):
+    if not article_body and len(original_summary) < 200 and article.get("link"):
         article_body = _fetch_article_body_text(article.get("link"))
         if article_body:
             article["content"] = article_body
@@ -336,8 +331,14 @@ Rewritten three-line summary:
     validated = None
     used_engine = None
 
-    # 1. Try Groq first if configured and package is available (with brief 429 pacing)
-    if Groq is not None and api_key and model:
+    # 1. Try Local LLM (Ollama phi/mistral) FIRST
+    ollama_res = _summarize_with_ollama(system_prompt, prompt)
+    validated = _validate_summary(ollama_res)
+    if validated:
+        used_engine = "Local LLM (Ollama)"
+
+    # 2. Fallback to Groq if Local LLM is unavailable or failed validation
+    if not validated and Groq is not None and api_key and model:
         import time
         for attempt in range(2):
             try:
@@ -358,29 +359,20 @@ Rewritten three-line summary:
                 result = (response.choices[0].message.content or "").strip()
                 validated = _validate_summary(result)
                 if validated:
-                    used_engine = f"Groq ({model})"
-                else:
-                    print(f"⚠️ Groq summary validation failed ({model}); trying Ollama (phi/mistral) fallback...")
+                    used_engine = f"Groq Fallback ({model})"
                 break
             except Exception as exc:
                 err_txt = str(exc).lower()
                 if attempt == 0 and ("429" in err_txt or "rate" in err_txt):
                     time.sleep(2.5)
                     continue
-                print(f"⚠️ Groq summary error ({type(exc).__name__}: {exc}); trying Ollama (phi/mistral) fallback...")
+                print(f"⚠️ Groq fallback error ({type(exc).__name__}: {exc})")
                 break
-
-    # 2. Fallback to local Ollama (phi:latest or mistral:latest) if Groq failed or is unconfigured
-    if not validated:
-        ollama_res = _summarize_with_ollama(system_prompt, prompt)
-        validated = _validate_summary(ollama_res)
-        if validated:
-            used_engine = "Ollama (phi/mistral)"
 
     if not validated:
         return _rss_summary_fallback(
             original_summary or source_context[:300],
-            "Both Groq and Ollama fallback failed to produce a valid summary"
+            "Both Local LLM and Groq fallback failed to produce a valid summary"
         )
 
     # Detect nearly identical RSS summaries
@@ -396,6 +388,94 @@ Rewritten three-line summary:
 
     print(f"✅ Summary generated using {used_engine}: {title[:80]}")
     return validated
+
+
+def batch_generate_ai_summaries(articles: list[dict], batch_size: int = 8) -> list[str]:
+    """Generate factual 3-sentence summaries in batches (Local LLM first, Groq fallback).
+
+    Batching 8 articles per LLM call reduces ~150 calls down to ~19 calls,
+    making Local LLM fast without artificial rate caps.
+    """
+    import json
+
+    if not articles:
+        return []
+
+    summaries: list[str] = [""] * len(articles)
+    system_prompt = (
+        "You are a careful news editor. Summarize only the supplied article information. "
+        "Never invent facts. Return valid JSON only."
+    )
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    groq_model = os.getenv("GROQ_MODEL", "").strip()
+
+    for start in range(0, len(articles), batch_size):
+        chunk = articles[start : start + batch_size]
+        lines = []
+        for idx, art in enumerate(chunk):
+            title = clean_text(art.get("title") or art.get("original_title") or "")
+            rss_sum = clean_text(art.get("summary") or "")
+            if len(rss_sum) < 200 and not art.get("content") and art.get("link"):
+                body = _fetch_article_body_text(art.get("link"))
+                if body:
+                    art["content"] = body
+            context = clean_text(art.get("content") or "")[:600] or rss_sum[:600]
+            lines.append(f"[{idx}] Title: {title}\nContext: {rss_sum} {context[:400]}".strip())
+
+        prompt = (
+            "Write a clear, factual 2-to-3 sentence rewritten summary for EACH numbered article below.\n"
+            "Do not invent facts. Return ONLY JSON mapping index to summary string:\n"
+            '{"summaries": {"0": "...", "1": "..."}}\n\n'
+            + "\n\n".join(lines)
+        )
+
+        parsed_map = None
+
+        # 1. Local LLM (Ollama phi/mistral) FIRST
+        raw_local = _summarize_with_ollama(system_prompt, prompt, json_mode=True)
+        if raw_local:
+            m = re.search(r"\{.*\}", raw_local, re.DOTALL)
+            if m:
+                try:
+                    data = json.loads(m.group(0))
+                    if isinstance(data.get("summaries"), dict):
+                        parsed_map = data["summaries"]
+                except Exception:
+                    pass
+
+        # 2. Groq FALLBACK if Local LLM batch failed
+        if not parsed_map and Groq is not None and api_key and groq_model:
+            try:
+                client = Groq(api_key=api_key, timeout=GROQ_TIMEOUT_SECONDS, max_retries=1)
+                resp = client.chat.completions.create(
+                    model=groq_model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": prompt},
+                    ],
+                    temperature=0.3,
+                    response_format={"type": "json_object"},
+                )
+                raw_groq = (resp.choices[0].message.content or "").strip()
+                m = re.search(r"\{.*\}", raw_groq, re.DOTALL)
+                if m:
+                    data = json.loads(m.group(0))
+                    if isinstance(data.get("summaries"), dict):
+                        parsed_map = data["summaries"]
+            except Exception as exc:
+                print(f"⚠️ Batch Groq fallback note: {exc}")
+
+        for idx, art in enumerate(chunk):
+            val = ""
+            if parsed_map:
+                cand = str(parsed_map.get(str(idx), "")).strip()
+                if len(re.findall(r"\b[\w’'-]+\b", cand)) >= 10:
+                    val = cand
+            if not val:
+                val = generate_ai_summary(art)
+            summaries[start + idx] = val
+
+    return summaries
 
 
 # ============================================================

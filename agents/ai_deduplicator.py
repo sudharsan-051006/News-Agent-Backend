@@ -387,10 +387,11 @@ def ai_deduplicate_and_merge_headlines(
         # Stage A: Mistral batch scan of all articles in this category
         candidate_pairs = set(_find_same_incident_groups_with_mistral(cat, cat_items, model=active_model))
 
-        # Safety-net: also add any pair with strong NLP/entity overlap (>= 0.20)
+        # Safety-net: only add pairs with strong title/entity overlap (>= 0.42)
+        # Stage A already scans the entire category with Mistral in one batch call.
         for i in range(len(cat_items)):
             for j in range(i + 1, len(cat_items)):
-                if _compute_story_overlap(cat_items[i], cat_items[j]) >= 0.20:
+                if _compute_story_overlap(cat_items[i], cat_items[j]) >= 0.42:
                     candidate_pairs.add((i, j))
 
         # Stage B: Verify each candidate pair with Mistral + DuckDuckGo web search tool and merge
