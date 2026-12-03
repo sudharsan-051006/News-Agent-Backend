@@ -92,6 +92,7 @@ Return a valid JSON object matching this schema exactly:
 
 Return ONLY the raw JSON string with no backticks, no markdown fencing, and no preamble."""
 
+    article_data = None
     try:
         NUM_CORES = os.cpu_count() or 16
         res = ollama.chat(
@@ -100,19 +101,57 @@ Return ONLY the raw JSON string with no backticks, no markdown fencing, and no p
                 {"role": "system", "content": "You are a professional, fact-grounded investigative news editor. Output pure valid JSON."},
                 {"role": "user", "content": prompt},
             ],
+            format="json",
             options={"temperature": 0.3, "num_thread": NUM_CORES},
         )
         content = res["message"]["content"].strip()
-        # Clean json fencing if present
-        if content.startswith("```"):
-            content = re.sub(r"^```(?:json)?", "", content).strip()
-            content = re.sub(r"```$", "", content).strip()
-
-        article_data = json.loads(content)
-        print("✅ Article synthesized cleanly via local LLM.")
-
+        match = re.search(r"\{.*\}", content, re.DOTALL)
+        if match:
+            article_data = json.loads(match.group(0))
+            print("✅ Article synthesized cleanly via local LLM.")
     except Exception as exc:
-        print(f"⚠️ LLM generation fallback ({exc}). Assembling structured deterministic article...")
+        print(f"⚠️ Local LLM article synthesis error ({exc}); trying Groq fallback...")
+
+    # Fallback to Groq if local LLM failed
+    if not article_data:
+        groq_key = os.getenv("GROQ_API_KEY", "").strip()
+        groq_model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
+        if groq_key:
+            try:
+                from groq import Groq
+                client = Groq(api_key=groq_key, timeout=30)
+                resp = client.chat.completions.create(
+                    model=groq_model,
+                    messages=[
+                        {"role": "system", "content": "You are a professional, fact-grounded investigative news editor. Output pure valid JSON."},
+                        {"role": "user", "content": prompt},
+                    ],
+                    temperature=0.3,
+                    response_format={"type": "json_object"},
+                )
+                raw = (resp.choices[0].message.content or "").strip()
+                match = re.search(r"\{.*\}", raw, re.DOTALL)
+                if match:
+                    article_data = json.loads(match.group(0))
+                    print(f"✅ Article synthesized via Groq fallback ({groq_model}).")
+            except Exception as g_exc:
+                print(f"⚠️ Groq fallback failed ({g_exc}).")
+
+    if not article_data:
+        print("⚠️ Assembling clean structured fallback article...")
+        cleaned_chunks = []
+        for e in evidence_items[:3]:
+            txt = re.sub(r"\s+", " ", (e.get("text") or "")).strip()
+            if txt:
+                # Trim cleanly at sentence boundary
+                snippet = txt[:900]
+                last_dot = snippet.rfind(".")
+                if last_dot > 200:
+                    snippet = snippet[: last_dot + 1]
+                src_label = e.get("source") or "Primary Source"
+                cleaned_chunks.append(f"According to {src_label}, {snippet}")
+        clean_report = "\n\n".join(cleaned_chunks) or f"{topic_name} is currently developing across multiple verified news outlets."
+
         article_data = {
             "headline": topic_name,
             "why_trending": dossier.get("why_trending") or f"Rapid coverage acceleration across independent outlets with {velocity}x velocity.",
@@ -128,7 +167,7 @@ Return ONLY the raw JSON string with no backticks, no markdown fencing, and no p
                 f"Corroborating Sources: {len(verified_sources)} outlets"
             ],
             "official_quotes": ["Monitoring official agency releases."],
-            "deep_dive_report": evidence_text[:600],
+            "deep_dive_report": clean_report,
             "what_next": "Follow Elinity News for continuous updates as further developments unfold."
         }
 

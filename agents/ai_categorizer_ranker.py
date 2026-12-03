@@ -28,27 +28,32 @@ load_dotenv(ROOT_DIR / ".env")
 
 
 def _call_llm_json(prompt: str, temperature: float = 0.1) -> Optional[dict]:
-    """Call local Ollama (phi/mistral) FIRST, then fallback to Groq if configured."""
-    try:
-        import ollama
-        model = os.getenv("DEDUP_OLLAMA_MODEL", "mistral:latest")
-        res = ollama.chat(
-            model=model,
-            messages=[{"role": "user", "content": prompt}],
-            format="json",
-            options={"temperature": temperature, "num_thread": os.cpu_count() or 4},
-        )
-        raw = (res.get("message", {}).get("content") or "").strip()
-        match = re.search(r"\{.*\}", raw, re.DOTALL)
-        if match:
-            return json.loads(match.group(0))
-    except Exception as exc:
-        print(f"  ⚠️ Ollama JSON call failed ({exc}); trying Groq fallback...")
+    """Use Groq first on 2-core GitHub Actions runners; Local LLM (Ollama) first locally."""
+    is_ci = os.getenv("GITHUB_ACTIONS", "").lower() == "true"
 
-    groq_key = os.getenv("GROQ_API_KEY", "").strip()
-    groq_model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
+    def _try_local() -> Optional[dict]:
+        try:
+            import ollama
+            model = os.getenv("DEDUP_OLLAMA_MODEL", "mistral:latest")
+            res = ollama.chat(
+                model=model,
+                messages=[{"role": "user", "content": prompt}],
+                format="json",
+                options={"temperature": temperature, "num_thread": os.cpu_count() or 4},
+            )
+            raw = (res.get("message", {}).get("content") or "").strip()
+            match = re.search(r"\{.*\}", raw, re.DOTALL)
+            if match:
+                return json.loads(match.group(0))
+        except Exception as exc:
+            print(f"  ⚠️ Ollama JSON call failed ({exc})")
+        return None
 
-    if groq_key:
+    def _try_groq() -> Optional[dict]:
+        groq_key = os.getenv("GROQ_API_KEY", "").strip()
+        groq_model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
+        if not groq_key:
+            return None
         try:
             from groq import Groq
             client = Groq(api_key=groq_key, timeout=30)
@@ -63,8 +68,13 @@ def _call_llm_json(prompt: str, temperature: float = 0.1) -> Optional[dict]:
             if match:
                 return json.loads(match.group(0))
         except Exception as exc:
-            print(f"  ⚠️ Groq JSON fallback failed ({exc})")
+            print(f"  ⚠️ Groq JSON call failed ({exc})")
+        return None
 
+    for fn in ((_try_groq, _try_local) if is_ci else (_try_local, _try_groq)):
+        res = fn()
+        if res is not None:
+            return res
     return None
 
 

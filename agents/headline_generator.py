@@ -330,23 +330,15 @@ Rewritten three-line summary:
     model = os.getenv("GROQ_MODEL", "").strip()
     validated = None
     used_engine = None
+    is_ci = os.getenv("GITHUB_ACTIONS", "").lower() == "true"
 
-    # 1. Try Local LLM (Ollama phi/mistral) FIRST
-    ollama_res = _summarize_with_ollama(system_prompt, prompt)
-    validated = _validate_summary(ollama_res)
-    if validated:
-        used_engine = "Local LLM (Ollama)"
-
-    # 2. Fallback to Groq if Local LLM is unavailable or failed validation
-    if not validated and Groq is not None and api_key and model:
+    def _try_groq():
+        if Groq is None or not (api_key and model):
+            return None, None
         import time
         for attempt in range(2):
             try:
-                client = Groq(
-                    api_key=api_key,
-                    timeout=GROQ_TIMEOUT_SECONDS,
-                    max_retries=1
-                )
+                client = Groq(api_key=api_key, timeout=GROQ_TIMEOUT_SECONDS, max_retries=1)
                 response = client.chat.completions.create(
                     model=model,
                     messages=[
@@ -357,22 +349,34 @@ Rewritten three-line summary:
                     max_tokens=260,
                 )
                 result = (response.choices[0].message.content or "").strip()
-                validated = _validate_summary(result)
-                if validated:
-                    used_engine = f"Groq Fallback ({model})"
+                val = _validate_summary(result)
+                if val:
+                    return val, f"Groq ({model})"
                 break
             except Exception as exc:
                 err_txt = str(exc).lower()
                 if attempt == 0 and ("429" in err_txt or "rate" in err_txt):
                     time.sleep(2.5)
                     continue
-                print(f"⚠️ Groq fallback error ({type(exc).__name__}: {exc})")
+                print(f"⚠️ Groq error ({type(exc).__name__}: {exc})")
                 break
+        return None, None
+
+    def _try_local():
+        res = _summarize_with_ollama(system_prompt, prompt)
+        val = _validate_summary(res)
+        return (val, "Local LLM (Ollama)") if val else (None, None)
+
+    # On 2-core CI runners, Groq is ~50x faster; locally on PC, Local LLM runs first
+    for fn in ((_try_groq, _try_local) if is_ci else (_try_local, _try_groq)):
+        validated, used_engine = fn()
+        if validated:
+            break
 
     if not validated:
         return _rss_summary_fallback(
             original_summary or source_context[:300],
-            "Both Local LLM and Groq fallback failed to produce a valid summary"
+            "Both Local LLM and Groq failed to produce a valid summary"
         )
 
     # Detect nearly identical RSS summaries
@@ -430,40 +434,57 @@ def batch_generate_ai_summaries(articles: list[dict], batch_size: int = 8) -> li
         )
 
         parsed_map = None
+        is_ci = os.getenv("GITHUB_ACTIONS", "").lower() == "true"
 
-        # 1. Local LLM (Ollama phi/mistral) FIRST
-        raw_local = _summarize_with_ollama(system_prompt, prompt, json_mode=True)
-        if raw_local:
-            m = re.search(r"\{.*\}", raw_local, re.DOTALL)
-            if m:
-                try:
-                    data = json.loads(m.group(0))
-                    if isinstance(data.get("summaries"), dict):
-                        parsed_map = data["summaries"]
-                except Exception:
-                    pass
-
-        # 2. Groq FALLBACK if Local LLM batch failed
-        if not parsed_map and Groq is not None and api_key and groq_model:
-            try:
-                client = Groq(api_key=api_key, timeout=GROQ_TIMEOUT_SECONDS, max_retries=1)
-                resp = client.chat.completions.create(
-                    model=groq_model,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": prompt},
-                    ],
-                    temperature=0.3,
-                    response_format={"type": "json_object"},
-                )
-                raw_groq = (resp.choices[0].message.content or "").strip()
-                m = re.search(r"\{.*\}", raw_groq, re.DOTALL)
+        def _batch_local():
+            raw = _summarize_with_ollama(system_prompt, prompt, json_mode=True)
+            if raw:
+                m = re.search(r"\{.*\}", raw, re.DOTALL)
                 if m:
-                    data = json.loads(m.group(0))
-                    if isinstance(data.get("summaries"), dict):
-                        parsed_map = data["summaries"]
-            except Exception as exc:
-                print(f"⚠️ Batch Groq fallback note: {exc}")
+                    try:
+                        d = json.loads(m.group(0))
+                        if isinstance(d.get("summaries"), dict):
+                            return d["summaries"]
+                    except Exception:
+                        pass
+            return None
+
+        def _batch_groq():
+            if Groq is None or not (api_key and groq_model):
+                return None
+            import time
+            for attempt in range(2):
+                try:
+                    client = Groq(api_key=api_key, timeout=GROQ_TIMEOUT_SECONDS, max_retries=1)
+                    resp = client.chat.completions.create(
+                        model=groq_model,
+                        messages=[
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": prompt},
+                        ],
+                        temperature=0.3,
+                        response_format={"type": "json_object"},
+                    )
+                    raw_g = (resp.choices[0].message.content or "").strip()
+                    m = re.search(r"\{.*\}", raw_g, re.DOTALL)
+                    if m:
+                        d = json.loads(m.group(0))
+                        if isinstance(d.get("summaries"), dict):
+                            return d["summaries"]
+                    break
+                except Exception as exc:
+                    if attempt == 0 and ("429" in str(exc).lower() or "rate" in str(exc).lower()):
+                        time.sleep(2.5)
+                        continue
+                    print(f"⚠️ Batch Groq note: {exc}")
+                    break
+            return None
+
+        # On 2-core CI runners use Groq first; locally on PC use Local LLM first
+        for fn in ((_batch_groq, _batch_local) if is_ci else (_batch_local, _batch_groq)):
+            parsed_map = fn()
+            if parsed_map:
+                break
 
         for idx, art in enumerate(chunk):
             val = ""
