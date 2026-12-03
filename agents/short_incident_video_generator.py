@@ -198,7 +198,7 @@ def generate_qr_card(url: str, size: int = 140) -> np.ndarray:
         box_size=4,
         border=1,
     )
-    qr.add_data(url or "https://elinity.news")
+    qr.add_data(url or "https://elinity.in")
     qr.make(fit=True)
     img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
     img = img.resize((size, size), Image.Resampling.LANCZOS)
@@ -290,7 +290,7 @@ def render_short_incident_slide(
     draw.text((40, chyron_top + 130), card_content[:140], font=f_body, fill=(220, 220, 220))
 
     # Scannable QR Badge (Bottom Right)
-    qr_card = generate_qr_card(f"https://elinity.news/article/{dossier.get('incident_id', 'latest')}", size=130)
+    qr_card = generate_qr_card(f"https://elinity.in/article/{dossier.get('incident_id', 'latest')}", size=130)
     qr_pil = Image.fromarray(qr_card)
     qr_x, qr_y = VIDEO_WIDTH - 220, chyron_top + 60
     img_pil.paste(qr_pil, (qr_x, qr_y))

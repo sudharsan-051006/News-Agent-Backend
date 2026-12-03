@@ -23,7 +23,10 @@ load_dotenv(ROOT_DIR / ".env")
 
 import requests
 from bs4 import BeautifulSoup
-from duckduckgo_search import DDGS
+try:
+    from ddgs import DDGS
+except ImportError:
+    from duckduckgo_search import DDGS
 from agents.news_video_generator import resolve_actual_publisher
 from agents.image_quality_filter import fetch_and_validate_image
 
@@ -242,9 +245,15 @@ def investigate_incident(
 
     # Phase 2: Live multi-source web verification via DuckDuckGo
     print("🌐 Phase 2: Live multi-source web verification via DuckDuckGo...")
-    # Extract 3-5 core search keywords (omit stopwords and punctuation)
+    # Extract 3-5 unique core search keywords (omit stopwords, punctuation, and duplicates)
     stopwords = {"and", "the", "for", "with", "from", "after", "into", "over", "about", "says", "said"}
-    words = [w for w in re.sub(r"[^\w\s]", " ", topic_name).split() if len(w) > 3 and w.lower() not in stopwords]
+    words = []
+    seen_words = set()
+    for w in re.sub(r"[^\w\s]", " ", topic_name).split():
+        wl = w.lower()
+        if len(w) > 3 and wl not in stopwords and wl not in seen_words:
+            seen_words.add(wl)
+            words.append(w)
     clean_query = " ".join(words[:4]) if words else topic_name[:40]
 
     search_queries = [

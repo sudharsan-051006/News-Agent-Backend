@@ -44,7 +44,10 @@ def web_search_incident(query: str, max_results: int = 4) -> str:
     if not clean_query:
         return "No query provided."
     try:
-        from duckduckgo_search import DDGS
+        try:
+            from ddgs import DDGS
+        except ImportError:
+            from duckduckgo_search import DDGS
         results = []
         with DDGS() as ddgs:
             for item in ddgs.text(clean_query, max_results=max_results):
