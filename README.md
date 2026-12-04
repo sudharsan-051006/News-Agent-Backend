@@ -1,6 +1,6 @@
 # Elinity News Network — News Agent Backend
 
-An autonomous, end-to-end AI newsroom backend that ingests public and private RSS feeds, detects breaking velocity trends, performs multi-source investigative fact-checking, synthesizes long-form articles, renders 1080p broadcast bulletins & 60-second incident spotlight shorts, and delivers personalized email briefings and interactive feeds to the [`news_web`](../News_Agents) React frontend.
+An autonomous, end-to-end AI newsroom backend that ingests public and private RSS feeds, detects breaking velocity trends, performs multi-source investigative fact-checking, synthesizes long-form articles, renders 1080p broadcast bulletins & 60-second incident spotlight shorts, and delivers personalized email briefings and interactive feeds to the [`news_web`]([https://github.com/sudharsan-051006/News-Agents/]) React frontend.
 
 ---
 
