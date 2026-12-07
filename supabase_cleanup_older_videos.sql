@@ -18,7 +18,7 @@ DECLARE
     records_count INT := 0;
 BEGIN
     -- A. Delete storage objects older than 2 days (48 hours) from 'news_videos' bucket
-    -- Preserves:
+    -- Including old thumbnails under 'thumbnails/' while preserving:
     --   - 'broadcast_manifest.json'
     --   - Any file containing '_latest'
     --   - Any file starting with 'elinity_brand_intro'
@@ -27,10 +27,10 @@ BEGIN
     WHERE bucket_id = 'news_videos'
       AND created_at < NOW() - INTERVAL '2 days'
       AND name != 'broadcast_manifest.json'
+      AND name NOT IN ('interactions', 'thumbnails', 'interactions/', 'thumbnails/')
       AND name NOT LIKE '%_latest.%'
       AND name NOT LIKE 'elinity_brand_intro%'
-      AND name NOT LIKE 'interactions%'
-      AND name NOT LIKE 'thumbnails%';
+      AND name NOT LIKE 'interactions/%';
       
     GET DIAGNOSTICS storage_count = ROW_COUNT;
 

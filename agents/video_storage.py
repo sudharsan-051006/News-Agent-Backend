@@ -329,6 +329,14 @@ def cleanup_older_storage_videos(
                     supabase.storage.from_(bucket_name).remove([f_name])
                     deleted_files.append(f_name)
                     print(f"   🗑️ Removed: {f_name}")
+                    if f_name.endswith(".mp4"):
+                        stem = Path(f_name).stem
+                        for ext in ("jpg", "png", "jpeg", "webp"):
+                            thumb_path = f"thumbnails/{stem}.{ext}"
+                            try:
+                                supabase.storage.from_(bucket_name).remove([thumb_path])
+                            except Exception:
+                                pass
                 except Exception as del_err:
                     print(f"   ⚠️ Could not delete {f_name}: {del_err}")
 
@@ -440,13 +448,13 @@ def sync_broadcast_manifest(bucket_name: str = DEFAULT_BUCKET_NAME) -> Optional[
                 d_str, t_str = date_match.groups()
                 t_formatted = t_str.replace("-", ":")
                 published_at = f"{d_str} • {t_formatted}"
-                published_ago = f"Today, {t_formatted}"
+                published_ago = published_at
             elif "latest" in name:
                 published_at = "Latest Broadcast Edition"
-                published_ago = "Just Now • Live"
+                published_ago = "Latest Edition"
             else:
                 published_at = "Recent Broadcast"
-                published_ago = "Today"
+                published_ago = "Recent"
 
             # Dynamic accurate duration resolution:
             # 1. From durations cache
