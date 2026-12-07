@@ -10,11 +10,11 @@ on:
       limit:
         description: 'Number of short videos to produce'
         required: false
-        default: '1'
+        default: '2'
       min_velocity:
         description: 'Minimum velocity threshold for incident selection'
         required: false
-        default: '1.5'
+        default: '2'
       force:
         description: 'Force generate even if already covered'
         required: false
