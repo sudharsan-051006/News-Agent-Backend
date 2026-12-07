@@ -242,6 +242,17 @@ def persist_incident_article_to_db(article_dossier: Dict[str, Any]) -> bool:
         conn.close()
         print(f"✅ Enriched incident dossier persisted to Neon DB (ID: {incident_id}).")
 
+        try:
+            from agents.rag_indexer import index_neon_snapshot
+            index_neon_snapshot(
+                incident_id,
+                article_dossier.get("headline") or "",
+                article_dossier.get("pillar") or "General",
+                f"{why_trending}\n\n{summary_payload}",
+            )
+        except Exception:
+            pass
+
         # Also write standalone markdown report file to disk for direct inspection & web UI
         try:
             rep_dir = ROOT_DIR / "outputs" / "reports"

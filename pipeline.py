@@ -202,6 +202,12 @@ def build_news_cache():
             title = str(article.get("title") or "Untitled")[:80]
             print(f"❌ Public cache insert failed for {title}: {type(exc).__name__}: {exc}")
 
+    try:
+        from agents.rag_indexer import index_supabase_articles
+        index_supabase_articles(processed)
+    except Exception:
+        pass
+
     print(f"✅ Shared public cache built: {stored}/{len(processed)} articles stored.")
     return stored, categories
 
