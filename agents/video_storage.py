@@ -101,6 +101,80 @@ def ensure_supabase_bucket(bucket_name: str = DEFAULT_BUCKET_NAME) -> bool:
         return False
 
 
+def compress_video_if_needed(
+    local_file_path: str,
+    max_mb: float = 48.0,
+    target_mb: float = 44.0,
+) -> str:
+    """Compress an MP4 in-place via FFmpeg if it exceeds max_mb (e.g. 50MB storage limit)."""
+    path = Path(local_file_path)
+    if not path.exists():
+        return local_file_path
+
+    file_size_mb = path.stat().st_size / (1024 * 1024)
+    if file_size_mb <= max_mb:
+        return local_file_path
+
+    print(
+        f"🗜️ Video '{path.name}' is {file_size_mb:.2f} MB (exceeds {max_mb:.0f} MB limit). "
+        f"Compressing to ~{target_mb:.0f} MB..."
+    )
+
+    try:
+        import subprocess
+        import imageio_ffmpeg
+
+        ff = imageio_ffmpeg.get_ffmpeg_exe()
+        duration = probe_media_duration_seconds(path) or 300.0
+        audio_kbps = 96
+        total_kbps = int((target_mb * 8 * 1024) / max(duration, 10.0))
+        video_kbps = max(150, total_kbps - audio_kbps)
+
+        temp_out = path.with_name(f"{path.stem}.compressed{path.suffix}")
+        cmd = [
+            ff,
+            "-y",
+            "-i",
+            str(path),
+            "-vf",
+            "scale='min(1280,iw)':-2",
+            "-c:v",
+            "libx264",
+            "-b:v",
+            f"{video_kbps}k",
+            "-maxrate",
+            f"{int(video_kbps * 1.15)}k",
+            "-bufsize",
+            f"{int(video_kbps * 2)}k",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            f"{audio_kbps}k",
+            "-movflags",
+            "+faststart",
+            str(temp_out),
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if res.returncode == 0 and temp_out.exists():
+            new_size_mb = temp_out.stat().st_size / (1024 * 1024)
+            if new_size_mb > 0 and new_size_mb < file_size_mb:
+                temp_out.replace(path)
+                print(f"✅ Compressed '{path.name}': {file_size_mb:.2f} MB -> {new_size_mb:.2f} MB")
+                return str(path)
+            temp_out.unlink(missing_ok=True)
+        else:
+            print(f"⚠️ FFmpeg compression failed (code {res.returncode}); using original file.")
+            temp_out.unlink(missing_ok=True)
+    except Exception as exc:
+        print(f"⚠️ Video compression error: {exc}; using original file.")
+
+    return local_file_path
+
+
 def upload_to_supabase_storage(
     local_file_path: str,
     destination_name: Optional[str] = None,
@@ -111,6 +185,7 @@ def upload_to_supabase_storage(
     Returns:
         Tuple of (success_boolean, public_url_or_error)
     """
+    local_file_path = compress_video_if_needed(local_file_path, max_mb=48.0, target_mb=44.0)
     path = Path(local_file_path)
     if not path.exists():
         return False, f"File does not exist: {local_file_path}"
@@ -284,9 +359,35 @@ def sync_broadcast_manifest(bucket_name: str = DEFAULT_BUCKET_NAME) -> Optional[
         }
 
         editions = []
+        has_timestamped_top25 = any(
+            it.get("name", "").endswith(".mp4")
+            and not it.get("name", "").endswith("_latest.mp4")
+            and not it.get("name", "").startswith("short_")
+            and "trending" not in it.get("name", "")
+            for it in items
+        )
+        has_timestamped_trending = any(
+            it.get("name", "").endswith(".mp4")
+            and not it.get("name", "").endswith("_latest.mp4")
+            and "trending" in it.get("name", "")
+            for it in items
+        )
+
+        has_timestamped_shorts = any(
+            it.get("name", "").endswith(".mp4")
+            and it.get("name", "").startswith("short_")
+            for it in items
+        )
+
         for it in items:
             name = it.get("name", "")
             if not name.endswith(".mp4"):
+                continue
+            if name == "top25_headlines_latest.mp4" and has_timestamped_top25:
+                continue
+            if name == "trending_headlines_latest.mp4" and has_timestamped_trending:
+                continue
+            if name == "spotlight_latest.mp4" and has_timestamped_shorts:
                 continue
 
             size_mb = round((it.get("metadata") or {}).get("size", 0) / (1024 * 1024), 2)
@@ -379,8 +480,12 @@ def sync_broadcast_manifest(bucket_name: str = DEFAULT_BUCKET_NAME) -> Optional[
 
             thumbnail_url = f"https://atonkzxonfemlctmtdvo.supabase.co/storage/v1/object/public/{bucket_name}/thumbnails/{stem}.jpg"
 
+            # Use the video's Supabase Storage metadata timestamp directly as unique ID
+            video_ts_id = it.get("updated_at") or it.get("created_at") or datetime.now(timezone.utc).isoformat()
+
             edition_obj = {
-                "id": stem,
+                "id": str(video_ts_id),
+                "stem": stem,
                 "filename": name,
                 "video_name": name,
                 "categoryKey": category,
@@ -408,28 +513,15 @@ def sync_broadcast_manifest(bucket_name: str = DEFAULT_BUCKET_NAME) -> Optional[
         # Persist updated durations cache
         save_durations_cache(durations_cache)
 
-        # Sort: LATEST NEWS COMES FIRST
-        def sort_latest_first(e):
-            stem_id = e["id"]
-            if stem_id == "top25_headlines_latest":
-                return 1000.0
-            if stem_id == "trending_headlines_latest":
-                return 999.0
-            if "04-32PM" in stem_id:
-                return 500.0
-            if "04-27PM" in stem_id:
-                return 490.0
-            if "10-44AM" in stem_id:
-                return 300.0
-            if "08-30AM" in stem_id:
-                return 210.0
-            if "08-25AM" in stem_id:
-                return 200.0
-            if "07-41AM" in stem_id:
-                return 100.0
-            return 50.0
+        # Sort strictly by actual storage timestamp (newest first)
+        def sort_by_timestamp_desc(e):
+            ts = e.get("id") or ""
+            try:
+                return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
+            except Exception:
+                return 0.0
 
-        editions.sort(key=sort_latest_first, reverse=True)
+        editions.sort(key=sort_by_timestamp_desc, reverse=True)
 
         manifest = {
             "version": "1.0",
@@ -508,6 +600,7 @@ def upload_to_google_drive(
 
     Completely bypasses Supabase Storage to prevent exhausting database/bucket quotas.
     """
+    local_file_path = compress_video_if_needed(local_file_path, max_mb=48.0, target_mb=44.0)
     path = Path(local_file_path)
     if not path.exists():
         return False, f"File does not exist: {local_file_path}"

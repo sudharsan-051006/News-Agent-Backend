@@ -47,10 +47,11 @@ def _clean_storage_key(video_name_or_id: str) -> str:
 
 def _load_interactions_from_storage(storage_key: str) -> dict:
     default_data = {
-        "likes_count": 1420,
+        "likes_count": 0,
         "liked_users": [],
         "disliked_users": [],
-        "shares_count": 48,
+        "shares_count": 0,
+        "views_count": 0,
         "comments": [],
     }
     if not supabase_admin:
@@ -109,10 +110,11 @@ async def get_interactions(request):
         {
             "video_id": video_id,
             "video_name": video_name,
-            "likes_count": data.get("likes_count", 1420),
+            "likes_count": data.get("likes_count", 0),
             "has_liked": has_liked,
             "has_disliked": has_disliked,
-            "shares_count": data.get("shares_count", 48),
+            "shares_count": data.get("shares_count", 0),
+            "views_count": data.get("views_count", 0),
             "comments": data.get("comments", []),
         },
         headers=_cors_headers(),
@@ -301,6 +303,29 @@ async def record_share(request):
     )
 
 
+async def record_view(request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    video_id = body.get("video_id", "top25_latest")
+    video_name = body.get("video_name", f"{video_id}.mp4")
+
+    storage_key = _clean_storage_key(video_name or video_id)
+    if storage_key not in _INTERACTIONS_CACHE:
+        _INTERACTIONS_CACHE[storage_key] = _load_interactions_from_storage(storage_key)
+
+    data = _INTERACTIONS_CACHE[storage_key]
+    data["views_count"] = data.get("views_count", 0) + 1
+    _INTERACTIONS_CACHE[storage_key] = data
+    _save_interactions_to_storage(storage_key, data)
+
+    return web.json_response(
+        {"success": True, "views_count": data["views_count"]}, headers=_cors_headers()
+    )
+
+
 # ------------------------------------------------------------------------------
 # SUPABASE SAVED BROADCAST VIDEOS (stored with video_name in storage)
 # ------------------------------------------------------------------------------
@@ -404,6 +429,7 @@ def create_app():
     app.router.add_put("/api/broadcast/comment", edit_comment)
     app.router.add_delete("/api/broadcast/comment", delete_comment)
     app.router.add_post("/api/broadcast/share", record_share)
+    app.router.add_post("/api/broadcast/view", record_view)
     app.router.add_post("/api/broadcast/save", save_broadcast_video)
     app.router.add_delete("/api/broadcast/save", remove_saved_broadcast_video)
     app.router.add_get("/api/broadcast/saved", list_saved_broadcast_videos)

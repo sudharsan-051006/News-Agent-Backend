@@ -284,6 +284,22 @@ def investigate_incident(
                             print(f"      • Found [{publisher}]: {title[:55]}...")
                 except Exception as search_err:
                     print(f"      ℹ️ Search query note: {search_err}")
+
+            # Ensure at least 2-3 downloadable photos (bypassing blocked CDNs like c.ndtvimg.com)
+            if len(verified_images) < 3:
+                try:
+                    img_results = list(ddgs.images(clean_query, max_results=5))
+                    for ir in img_results:
+                        img_u = ir.get("image") or ""
+                        if not img_u or img_u in verified_images:
+                            continue
+                        if any(b in img_u.lower() for b in BLOCKED_DOMAINS):
+                            continue
+                        verified_images.append(img_u)
+                        if len(verified_images) >= 4:
+                            break
+                except Exception:
+                    pass
     except Exception as exc:
         print(f"ℹ️ DuckDuckGo note: {exc}")
 

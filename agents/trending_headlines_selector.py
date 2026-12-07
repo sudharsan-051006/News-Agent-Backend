@@ -47,21 +47,27 @@ def get_trending_headlines(
         import psycopg2
         conn = psycopg2.connect(NEON_DATABASE_URL)
         cur = conn.cursor()
+        # Match ai_news_trend_agent/api.py query: include all active snapshots with reference_articles
         query = """
-            SELECT 
-                id, 
-                topic_name, 
-                pillar, 
-                why_trending, 
-                velocity_score, 
-                summary, 
-                image_url, 
-                reference_articles, 
-                created_at
-            FROM topic_snapshots
-            WHERE image_url IS NOT NULL
-            ORDER BY created_at DESC, velocity_score DESC
-            LIMIT 50;
+            SELECT
+                t.id,
+                t.topic_name,
+                t.pillar,
+                t.why_trending,
+                t.velocity_score,
+                t.summary,
+                t.image_url,
+                t.reference_articles,
+                t.created_at
+            FROM topic_snapshots t
+            WHERE jsonb_array_length(
+                CASE
+                    WHEN jsonb_typeof(t.reference_articles::jsonb) = 'array' THEN t.reference_articles::jsonb
+                    ELSE '[]'::jsonb
+                END
+            ) > 0
+            ORDER BY t.created_at DESC, t.velocity_score DESC
+            LIMIT 60;
         """
         cur.execute(query)
         rows = cur.fetchall()
@@ -85,31 +91,23 @@ def get_trending_headlines(
 
     curated = []
     seen_titles = set()
+    pillar_counts: Dict[str, int] = {}
+    max_per_pillar = max(2, (target_count + 3) // 4)
+    deferred_items: List[Dict[str, Any]] = []
     images_dir = ROOT_DIR / "outputs" / "verified_images"
     images_dir.mkdir(parents=True, exist_ok=True)
 
-    for item in raw_topics:
-        if len(curated) >= target_count:
-            break
-
+    def _try_curate(item: Dict[str, Any], enforce_pillar_cap: bool) -> Optional[Dict[str, Any]]:
         title = _clean_headline(item["topic_name"])
         title_key = title.lower()[:40]
         if title_key in seen_titles:
-            continue
+            return None
 
-        img_url = item.get("image_url")
-        img_arr = None
+        pillar_key = (item.get("pillar") or "General").strip().lower()
+        if enforce_pillar_cap and pillar_counts.get(pillar_key, 0) >= max_per_pillar:
+            deferred_items.append(item)
+            return None
 
-        if verify_images and img_url:
-            valid_photo, img_arr, reason = fetch_and_validate_image(
-                img_url, min_width=320, min_height=180
-            )
-            if not valid_photo or img_arr is None:
-                continue
-
-        seen_titles.add(title_key)
-
-        # Extract primary reference link and source name
         refs = item.get("reference_articles") or []
         if isinstance(refs, str):
             try:
@@ -117,19 +115,48 @@ def get_trending_headlines(
             except Exception:
                 refs = []
 
+        # Collect candidate images from topic_snapshots.image_url and reference_articles
+        candidate_imgs = []
+        if item.get("image_url"):
+            candidate_imgs.append(item["image_url"])
+        if isinstance(refs, list):
+            for ref in refs:
+                if isinstance(ref, dict):
+                    for k in ("image_url", "image", "urlToImage", "thumbnail"):
+                        if ref.get(k) and ref[k] not in candidate_imgs:
+                            candidate_imgs.append(ref[k])
+
+        img_url = None
+        img_arr = None
+        if verify_images:
+            for cand in candidate_imgs:
+                valid_photo, arr, _reason = fetch_and_validate_image(
+                    cand, min_width=320, min_height=180
+                )
+                if valid_photo and arr is not None:
+                    img_url = cand
+                    img_arr = arr
+                    break
+            if not img_url or img_arr is None:
+                return None
+        elif candidate_imgs:
+            img_url = candidate_imgs[0]
+
+        seen_titles.add(title_key)
+        pillar_counts[pillar_key] = pillar_counts.get(pillar_key, 0) + 1
+
         primary_link = ""
         primary_source = "News Network"
         if refs and isinstance(refs, list):
             primary_link = refs[0].get("url") or refs[0].get("link") or ""
             primary_source = refs[0].get("source") or refs[0].get("title", "")[:20]
 
-        # Save verified photo to disk to guarantee 100% 1-to-1 match
         url_hash = hashlib.md5((img_url or "").encode()).hexdigest()[:8]
         saved_img_path = str(images_dir / f"trend_{len(curated)+1:02d}_{url_hash}.jpg")
         if img_arr is not None:
             cv2.imwrite(saved_img_path, img_arr)
 
-        curated.append({
+        return {
             "index": len(curated) + 1,
             "category": item["pillar"].upper(),
             "headline": title,
@@ -142,7 +169,22 @@ def get_trending_headlines(
             "link": primary_link,
             "velocity_score": item["velocity_score"],
             "is_trending": True,
-        })
+        }
+
+    for item in raw_topics:
+        if len(curated) >= target_count:
+            break
+        entry = _try_curate(item, enforce_pillar_cap=True)
+        if entry:
+            curated.append(entry)
+
+    # Backfill if pillar diversity left fewer than target_count
+    for item in deferred_items:
+        if len(curated) >= target_count:
+            break
+        entry = _try_curate(item, enforce_pillar_cap=False)
+        if entry:
+            curated.append(entry)
 
     print(f"✅ Curated {len(curated)} verified trending topics.")
     return curated

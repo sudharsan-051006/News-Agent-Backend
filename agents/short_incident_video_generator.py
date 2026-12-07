@@ -77,10 +77,15 @@ def download_and_cache_photo(url: str, out_dir: Path, idx: int) -> Optional[str]
     if not url or not url.startswith(("http://", "https://")):
         return None
     try:
-        req = urllib.request.Request(url, headers=BROWSER_HEADERS)
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            data = resp.read()
-        arr = np.asarray(bytearray(data), dtype=np.uint8)
+        import requests
+        headers = {
+            **BROWSER_HEADERS,
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            "Referer": "https://www.google.com/",
+        }
+        resp = requests.get(url, headers=headers, timeout=10)
+        resp.raise_for_status()
+        arr = np.asarray(bytearray(resp.content), dtype=np.uint8)
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if img is None:
             return None
