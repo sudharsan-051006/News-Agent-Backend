@@ -16,15 +16,41 @@ def _rows(response):
 
 
 def get_users_with_email():
-    """Return Supabase Auth users that have email addresses."""
-    response = supabase.auth.admin.list_users()
-    auth_users = getattr(response, "users", response)
+    """Return all Supabase Auth users that have email addresses (paginated)."""
     users = []
-    for user in auth_users:
-        email = getattr(user, "email", None)
-        user_id = getattr(user, "id", None)
-        if email and user_id:
-            users.append({"user_id": user_id, "email": email})
+    seen_ids = set()
+    page = 1
+    per_page = 100
+
+    while True:
+        try:
+            response = supabase.auth.admin.list_users(page=page, per_page=per_page)
+        except TypeError:
+            response = supabase.auth.admin.list_users()
+            auth_users = getattr(response, "users", response) or []
+            for user in auth_users:
+                email = getattr(user, "email", None)
+                user_id = getattr(user, "id", None)
+                if email and user_id and user_id not in seen_ids:
+                    seen_ids.add(user_id)
+                    users.append({"user_id": user_id, "email": email})
+            break
+
+        auth_users = getattr(response, "users", response) or []
+        if not auth_users:
+            break
+
+        for user in auth_users:
+            email = getattr(user, "email", None)
+            user_id = getattr(user, "id", None)
+            if email and user_id and user_id not in seen_ids:
+                seen_ids.add(user_id)
+                users.append({"user_id": user_id, "email": email})
+
+        if len(auth_users) < per_page:
+            break
+        page += 1
+
     return users
 
 
