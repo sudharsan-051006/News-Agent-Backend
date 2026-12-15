@@ -144,13 +144,56 @@ def get_all_private_sources():
 
 
 def get_user_selected_sources(user_id):
-    """Return only the category/RSS pairs explicitly selected by this user."""
+    """Return category/RSS pairs selected by this user from both `user_category_sources` and `user_sources`."""
     selections = _rows(
         supabase.table("user_category_sources")
         .select("user_id, category_id, rss_id")
         .eq("user_id", user_id)
         .execute()
     )
+
+    # Frontend CategoriesPanel saves public/personal RSS selections into `user_sources` (user_id, rss_id)
+    try:
+        plain_selections = _rows(
+            supabase.table("user_sources")
+            .select("user_id, rss_id")
+            .eq("user_id", user_id)
+            .execute()
+        )
+    except Exception:
+        plain_selections = []
+
+    if plain_selections:
+        plain_rss_ids = list({r["rss_id"] for r in plain_selections if r.get("rss_id")})
+        if plain_rss_ids:
+            cs_links = _rows(
+                supabase.table("category_sources")
+                .select("category_id, rss_id")
+                .in_("rss_id", plain_rss_ids)
+                .execute()
+            )
+            cats_by_rss = {}
+            for link in cs_links:
+                if link.get("rss_id") and link.get("category_id"):
+                    cats_by_rss.setdefault(link["rss_id"], []).append(link["category_id"])
+
+            # Legacy fallback if rss.category_id is set without category_sources
+            missing_rss_ids = [rid for rid in plain_rss_ids if rid not in cats_by_rss]
+            if missing_rss_ids:
+                legacy_rows = _rows(
+                    supabase.table("rss")
+                    .select("id, category_id")
+                    .in_("id", missing_rss_ids)
+                    .execute()
+                )
+                for lr in legacy_rows:
+                    if lr.get("id") and lr.get("category_id"):
+                        cats_by_rss.setdefault(lr["id"], []).append(lr["category_id"])
+
+            for rid in plain_rss_ids:
+                for cid in cats_by_rss.get(rid, []):
+                    selections.append({"user_id": user_id, "category_id": cid, "rss_id": rid})
+
     if not selections:
         return []
 
