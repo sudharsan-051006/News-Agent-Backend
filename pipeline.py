@@ -410,25 +410,7 @@ def run_pipeline():
 
         headlines = _limit_email_articles(_prepare_email_articles(raw_news))
         if not headlines:
-            print(f"ℹ️ No personal/selected sources for {email}; falling back to public news digest...")
-            try:
-                fallback_rows = get_cached_news_for_categories(public_categories) if public_categories else []
-                if not fallback_rows:
-                    from supabase_client import supabase
-                    fallback_rows = (
-                        supabase.table("news_cache")
-                        .select("category, ai_headline, original_title, ai_summary, link, source, image_url, published_at")
-                        .limit(60)
-                        .execute()
-                        .data
-                        or []
-                    )
-                headlines = _limit_email_articles(_prepare_email_articles(fallback_rows))
-            except Exception as fb_exc:
-                print(f"⚠️ Public fallback retrieval failed for {email}: {type(fb_exc).__name__}: {fb_exc}")
-
-        if not headlines:
-            print(f"⚠️ No cached articles available for {email}.")
+            print(f"⚠️ No cached articles matched selected sources for {email}.")
             skipped += 1
             continue
 
