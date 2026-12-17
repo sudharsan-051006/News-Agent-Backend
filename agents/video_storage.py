@@ -597,6 +597,239 @@ def save_video_metadata_to_db(
 # GOOGLE DRIVE INTEGRATION
 # =====================================================================
 
+def _get_drive_service(credentials_path: Optional[str] = None):
+    """Build an authenticated Google Drive v3 service from env JSON secrets or local files."""
+    from googleapiclient.discovery import build
+    from google.oauth2 import service_account
+    from google.oauth2.credentials import Credentials
+
+    scopes = ["https://www.googleapis.com/auth/drive"]
+    creds = None
+
+    # 1. OAuth2 token JSON from env var (recommended for personal Gmail Drive in CI)
+    token_env = os.getenv("GDRIVE_TOKEN_JSON", "").strip()
+    if token_env:
+        try:
+            creds = Credentials.from_authorized_user_info(json.loads(token_env), scopes=scopes)
+        except Exception as e:
+            print(f"⚠️ Could not parse GDRIVE_TOKEN_JSON: {e}")
+
+    # 2. Service account / OAuth JSON from env var
+    cred_env = os.getenv("GDRIVE_CREDENTIALS_JSON", "").strip()
+    if not creds and cred_env:
+        try:
+            cred_data = json.loads(cred_env)
+            if cred_data.get("type") == "service_account":
+                creds = service_account.Credentials.from_service_account_info(cred_data, scopes=scopes)
+        except Exception as e:
+            print(f"⚠️ Could not parse GDRIVE_CREDENTIALS_JSON: {e}")
+
+    # 3. Local token.json / credentials.json files
+    cred_file = credentials_path or os.getenv("GDRIVE_CREDENTIALS_FILE", "credentials.json")
+    token_file = Path(cred_file).parent / "token.json"
+
+    if not creds and token_file.exists():
+        try:
+            creds = Credentials.from_authorized_user_file(str(token_file), scopes=scopes)
+        except Exception as e:
+            print(f"⚠️ Could not load cached token.json: {e}")
+
+    if not creds and os.path.exists(cred_file):
+        with open(cred_file, "r", encoding="utf-8") as f:
+            cred_data = json.load(f)
+        if cred_data.get("type") == "service_account":
+            creds = service_account.Credentials.from_service_account_file(cred_file, scopes=scopes)
+        elif "installed" in cred_data or "web" in cred_data:
+            from google_auth_oauthlib.flow import InstalledAppFlow
+            flow = InstalledAppFlow.from_client_secrets_file(cred_file, scopes=scopes)
+            creds = flow.run_local_server(port=0)
+            with open(token_file, "w", encoding="utf-8") as t:
+                t.write(creds.to_json())
+
+    if creds and getattr(creds, "expired", False) and getattr(creds, "refresh_token", None):
+        try:
+            from google.auth.transport.requests import Request
+            creds.refresh(Request())
+        except Exception as e:
+            print(f"⚠️ Could not refresh Google Drive OAuth token: {e}")
+
+    if not creds:
+        return None
+    return build("drive", "v3", credentials=creds)
+
+
+def sync_drive_broadcast_manifest(
+    folder_id: Optional[str] = None,
+    service=None,
+    max_age_days: int = 2,
+) -> Optional[dict]:
+    """Rebuild news_web/public/broadcast/broadcast_manifest.json from Google Drive folder."""
+    try:
+        if service is None:
+            service = _get_drive_service()
+        if service is None:
+            return None
+
+        target_folder = (folder_id or os.getenv("GDRIVE_FOLDER_ID", "")).strip()
+        if "drive.google.com" in target_folder:
+            if "folders/" in target_folder:
+                target_folder = target_folder.split("folders/")[1].split("?")[0].strip()
+            elif "id=" in target_folder:
+                target_folder = target_folder.split("id=")[1].split("&")[0].strip()
+        if not target_folder:
+            return None
+
+        q = f"'{target_folder}' in parents and trashed = false"
+        resp = (
+            service.files()
+            .list(
+                q=q,
+                fields="files(id, name, createdTime, modifiedTime, size)",
+                pageSize=100,
+                orderBy="modifiedTime desc",
+            )
+            .execute()
+        )
+        items = resp.get("files", []) or []
+
+        now_utc = datetime.now(timezone.utc)
+        cutoff_seconds = max_age_days * 86400
+        active_items = []
+        for it in items:
+            name = it.get("name", "")
+            if not name.endswith(".mp4"):
+                continue
+            ts_str = it.get("modifiedTime") or it.get("createdTime")
+            age_sec = None
+            if ts_str:
+                try:
+                    age_sec = (now_utc - datetime.fromisoformat(ts_str.replace("Z", "+00:00"))).total_seconds()
+                except Exception:
+                    pass
+            if age_sec is not None and age_sec > cutoff_seconds and "_latest." not in name:
+                try:
+                    service.files().delete(fileId=it["id"]).execute()
+                    print(f"🗑️ [Drive Retention] Deleted old video: {name}")
+                    continue
+                except Exception:
+                    pass
+            active_items.append(it)
+
+        has_ts_top25 = any(
+            it.get("name", "").endswith(".mp4")
+            and not it.get("name", "").endswith("_latest.mp4")
+            and not it.get("name", "").startswith("short_")
+            and "trending" not in it.get("name", "")
+            for it in active_items
+        )
+        has_ts_trending = any(
+            it.get("name", "").endswith(".mp4")
+            and not it.get("name", "").endswith("_latest.mp4")
+            and "trending" in it.get("name", "")
+            for it in active_items
+        )
+        has_ts_shorts = any(
+            it.get("name", "").endswith(".mp4") and it.get("name", "").startswith("short_")
+            for it in active_items
+        )
+
+        root_dir = Path(__file__).resolve().parent.parent
+        durations_cache = load_durations_cache()
+        editions = []
+
+        for it in active_items:
+            name = it.get("name", "")
+            file_id = it.get("id", "")
+            if name == "top25_headlines_latest.mp4" and has_ts_top25:
+                continue
+            if name == "trending_headlines_latest.mp4" and has_ts_trending:
+                continue
+            if name == "spotlight_latest.mp4" and has_ts_shorts:
+                continue
+
+            stem = name[:-4]
+            size_mb = round(int(it.get("size") or 0) / (1024 * 1024), 2)
+            preview_url = f"https://drive.google.com/file/d/{file_id}/preview"
+            thumb_url = f"https://drive.google.com/thumbnail?id={file_id}&sz=w1280"
+
+            category = "top25"
+            badge = "DAILY BROADCAST"
+            title = "Top 25 Daily News Bulletin"
+            subtitle = "National & Global Broadcast • Multi-Source AI Synthesis"
+            summary = "Flagship automated daily news bulletin synthesizing verified global and national headlines."
+            coverage = "25 Verified Headlines"
+
+            if name.startswith("short_"):
+                category = "shorts"
+                badge = "60-SEC SPOTLIGHT"
+                clean_name = re.sub(r"_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}[AP]M", "", stem.replace("short_", ""))
+                title = clean_name.replace("_", " ").strip().title()
+                subtitle = "60-Second Fast-Paced Incident Spotlight"
+                summary = f"Rapid AI intelligence breakdown covering {title}."
+                coverage = "Focused Incident Analysis"
+            elif "trending" in name:
+                category = "trending"
+                badge = "TRENDING PULSE"
+                title = "Top Trending Stories Bulletin"
+                subtitle = "Viral Velocity & Social Signal Synthesis"
+                summary = "Curated velocity tracking across breaking developments."
+                coverage = "Top Velocity Stories"
+
+            date_match = re.search(r"(\d{4}-\d{2}-\d{2})_(\d{2}-\d{2}[AP]M)", name)
+            published_at = f"{date_match.group(1)} • {date_match.group(2).replace('-', ':')}" if date_match else "Recent Broadcast"
+            dur_sec = durations_cache.get(name)
+            duration_str = format_duration_timestamp(dur_sec) if dur_sec else ("01:00" if category == "shorts" else "04:00")
+            ts_id = it.get("modifiedTime") or it.get("createdTime") or datetime.now(timezone.utc).isoformat()
+
+            editions.append({
+                "id": str(ts_id),
+                "driveFileId": file_id,
+                "stem": stem,
+                "filename": name,
+                "video_name": name,
+                "categoryKey": category,
+                "label": f"{title} ({published_at})",
+                "badge": badge,
+                "videoUrl": preview_url,
+                "thumbnailUrl": thumb_url,
+                "duration": duration_str,
+                "duration_seconds": round(dur_sec, 2) if dur_sec else None,
+                "views": "4 Incident Segments" if category == "shorts" else ("10 Trending Topics" if "trending" in name else "25 Verified Headlines"),
+                "publishedAgo": published_at,
+                "channelName": "Elinity News Network",
+                "title": f"{title} ({published_at})",
+                "subtitle": subtitle,
+                "summary": summary,
+                "coverageBadge": coverage,
+                "publishedAt": published_at,
+                "fileSizeMb": size_mb,
+            })
+
+        editions.sort(
+            key=lambda e: datetime.fromisoformat(str(e["id"]).replace("Z", "+00:00")).timestamp(),
+            reverse=True,
+        )
+
+        manifest = {
+            "version": "1.0",
+            "storage": "google_drive",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "total_editions": len(editions),
+            "editions": editions,
+        }
+
+        local_web_manifest = root_dir.parent / "news_web" / "public" / "broadcast" / "broadcast_manifest.json"
+        if local_web_manifest.parent.exists():
+            with open(local_web_manifest, "w", encoding="utf-8") as mf:
+                json.dump(manifest, mf, indent=2)
+            print(f"📦 [Drive Manifest Sync] Saved {len(editions)} editions to {local_web_manifest}")
+
+        return manifest
+    except Exception as exc:
+        print(f"⚠️ [Drive Manifest Sync] Note: {exc}")
+        return None
+
+
 def upload_to_google_drive(
     local_file_path: str,
     folder_id_or_link: Optional[str] = None,
@@ -604,9 +837,9 @@ def upload_to_google_drive(
     destination_name: Optional[str] = None,
     supabase_url: Optional[str] = None,
 ) -> Tuple[bool, str]:
-    """Upload video directly to Google Drive via Google Apps Script (GAS) or Drive API.
+    """Upload video directly to Google Drive via Google Drive API (or GAS fallback).
 
-    Completely bypasses Supabase Storage to prevent exhausting database/bucket quotas.
+    Completely bypasses Supabase Storage to avoid exhausting bucket/egress quotas.
     """
     local_file_path = compress_video_if_needed(local_file_path, max_mb=48.0, target_mb=44.0)
     path = Path(local_file_path)
@@ -626,7 +859,43 @@ def upload_to_google_drive(
     dest_filename = destination_name or path.name
     file_size_mb = path.stat().st_size / (1024 * 1024)
 
-    # Method 1: Direct Google Apps Script (GAS) Upload (Zero credentials, zero Supabase)
+    # Method 1: Direct Google Drive v3 API (Service Account or OAuth token)
+    try:
+        from googleapiclient.http import MediaFileUpload
+
+        service = _get_drive_service(credentials_path=credentials_path)
+        if service:
+            file_metadata = {"name": dest_filename}
+            if folder_id:
+                file_metadata["parents"] = [folder_id]
+
+            media = MediaFileUpload(str(path), mimetype="video/mp4", resumable=True)
+            uploaded_file = (
+                service.files()
+                .create(body=file_metadata, media_body=media, fields="id, webViewLink")
+                .execute()
+            )
+
+            file_id = uploaded_file.get("id")
+            if file_id:
+                try:
+                    service.permissions().create(
+                        fileId=file_id,
+                        body={"type": "anyone", "role": "reader"},
+                    ).execute()
+                except Exception as perm_err:
+                    print(f"⚠️ Could not set public reader permission on Drive file {file_id}: {perm_err}")
+
+            preview_link = f"https://drive.google.com/file/d/{file_id}/preview" if file_id else (uploaded_file.get("webViewLink") or "")
+            print(f"✅ Google Drive upload complete! Preview: {preview_link}")
+            sync_drive_broadcast_manifest(folder_id=folder_id, service=service)
+            return True, preview_link
+    except ImportError:
+        print("ℹ️ [Google Drive] google-api-python-client is not installed; trying GAS fallback.")
+    except Exception as exc:
+        print(f"⚠️ [Google Drive API] {exc}")
+
+    # Method 2: Google Apps Script (GAS) fallback
     apps_script_url = os.getenv("GDRIVE_APPS_SCRIPT_URL", "").strip()
     if apps_script_url:
         try:
@@ -658,83 +927,7 @@ def upload_to_google_drive(
         except Exception as e:
             print(f"⚠️ Google Apps Script direct upload error: {e}")
 
-    # Check for credentials
-    cred_file = credentials_path or os.getenv("GDRIVE_CREDENTIALS_FILE", "credentials.json")
-
-    try:
-        from googleapiclient.discovery import build
-        from googleapiclient.http import MediaFileUpload
-        from google.oauth2 import service_account
-
-        creds = None
-        token_file = Path(cred_file).parent / "token.json"
-
-        # Check for cached OAuth token first
-        if token_file.exists():
-            try:
-                from google.oauth2.credentials import Credentials
-                creds = Credentials.from_authorized_user_file(
-                    str(token_file), scopes=["https://www.googleapis.com/auth/drive"]
-                )
-            except Exception as e:
-                print(f"⚠️ Could not load cached token.json: {e}")
-
-        # Check for service account or client secret credentials
-        if not creds and os.path.exists(cred_file):
-            with open(cred_file, "r", encoding="utf-8") as f:
-                cred_data = json.load(f)
-
-            if cred_data.get("type") == "service_account":
-                creds = service_account.Credentials.from_service_account_file(
-                    cred_file, scopes=["https://www.googleapis.com/auth/drive"]
-                )
-            elif "installed" in cred_data or "web" in cred_data:
-                from google_auth_oauthlib.flow import InstalledAppFlow
-                flow = InstalledAppFlow.from_client_secrets_file(
-                    cred_file, scopes=["https://www.googleapis.com/auth/drive"]
-                )
-                creds = flow.run_local_server(port=0)
-                with open(token_file, "w", encoding="utf-8") as t:
-                    t.write(creds.to_json())
-
-        if creds:
-            service = build("drive", "v3", credentials=creds)
-
-            file_metadata = {"name": path.name}
-            if folder_id:
-                file_metadata["parents"] = [folder_id]
-
-            media = MediaFileUpload(str(path), mimetype="video/mp4", resumable=True)
-            uploaded_file = (
-                service.files()
-                .create(body=file_metadata, media_body=media, fields="id, webViewLink")
-                .execute()
-            )
-
-            file_id = uploaded_file.get("id")
-            web_link = uploaded_file.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view"
-            print(f"✅ Google Drive upload complete! Link: {web_link}")
-            return True, web_link
-        else:
-            msg = (
-                f"Google Drive credentials file '{cred_file}' not found.\n"
-                f"To enable direct automated upload to Google Drive, place your service account or OAuth 'credentials.json' "
-                f"in the project folder or specify GDRIVE_CREDENTIALS_FILE in .env."
-            )
-            print(f"ℹ️ [Google Drive] {msg}")
-            return False, msg
-
-    except ImportError:
-        msg = (
-            "google-api-python-client is not yet installed in this venv. "
-            "To enable automated Drive uploads: pip install google-api-python-client google-auth."
-        )
-        print(f"ℹ️ [Google Drive] {msg}")
-        return False, msg
-    except Exception as exc:
-        err_msg = f"Google Drive upload encountered an error: {exc}"
-        print(f"❌ {err_msg}")
-        return False, err_msg
+    return False, "Google Drive upload failed (configure GDRIVE_TOKEN_JSON or GDRIVE_CREDENTIALS_JSON)."
 
 
 if __name__ == "__main__":

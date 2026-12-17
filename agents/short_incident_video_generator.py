@@ -492,19 +492,19 @@ def generate_short_incident_video(
         os.remove(temp_incident_mux)
 
     # Step 6: Store immediately in Supabase Storage and sync manifest
-    print(f"📦 [Storage] Storing 60s short in Supabase Storage: {video_filename}...")
-    sb_ok, sb_url = upload_to_supabase_storage(final_video_path, destination_name=video_filename)
-    if sb_ok:
-        supabase_url = sb_url
-        print(f"✅ Stored 60s short in Supabase CDN: {supabase_url}")
-        # Also upload as spotlight_latest.mp4
-        upload_to_supabase_storage(final_video_path, destination_name="spotlight_latest.mp4")
+    # Upload directly to Google Drive (Supabase Storage disabled by default to avoid quota limits)
+    supabase_url = None
+    if os.getenv("ENABLE_SUPABASE_VIDEO_UPLOAD", "").lower() == "true":
+        print(f"📦 [Storage] Storing 60s short in Supabase Storage: {video_filename}...")
+        sb_ok, sb_url = upload_to_supabase_storage(final_video_path, destination_name=video_filename)
+        if sb_ok:
+            supabase_url = sb_url
+            print(f"✅ Stored 60s short in Supabase CDN: {supabase_url}")
 
-    # Optional: Store in Google Drive via GAS if configured
     target_drive = drive_folder or os.getenv("GDRIVE_FOLDER_ID")
     drive_url = None
 
-    if target_drive:
+    if target_drive or os.getenv("GDRIVE_TOKEN_JSON") or os.getenv("GDRIVE_CREDENTIALS_JSON"):
         success, drive_msg = upload_to_google_drive(
             final_video_path,
             folder_id_or_link=target_drive,
