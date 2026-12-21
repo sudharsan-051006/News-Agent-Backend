@@ -538,33 +538,75 @@ def send_newspaper_email(
     hero = p1.get("hero") or {}
     briefs = p1.get("stories") or []
 
-    brief_html = "".join(
-        f"<li style='margin-bottom:8px;'><strong>{escape(b.get('title') or '')}</strong> "
-        f"<span style='color:#71717a;font-size:12px;'>({escape(b.get('source') or '')})</span></li>"
-        for b in briefs[:3]
+    brief_cards = []
+    for b in briefs[:3]:
+        b_link = str(b.get("link") or "").strip()
+        src_link = (
+            f'<a href="{escape(b_link)}" style="color:#ef4444;text-decoration:none;font-size:12px;font-weight:700;">Source &rarr;</a>'
+            if b_link
+            else ""
+        )
+        brief_cards.append(
+            f'<tr><td style="padding:12px 14px;background:#121215;border:1px solid #27272a;border-radius:8px;">'
+            f'<div style="font-family:Georgia,serif;font-size:15px;font-weight:700;color:#ffffff;line-height:1.35;margin-bottom:6px;">{escape(b.get("title") or "")}</div>'
+            f'<div style="font-size:13px;color:#d4d4d8;line-height:1.5;margin-bottom:8px;">{escape(str(b.get("summary") or "")[:180])}</div>'
+            f'{src_link}'
+            f'</td></tr><tr><td style="height:8px;"></td></tr>'
+        )
+    brief_html = "".join(brief_cards)
+
+    hero_img_html = (
+        f'<img src="{escape(hero.get("image_url") or "")}" alt="{escape(hero.get("title") or "")}" '
+        f'style="width:100%;max-width:100%;height:auto;max-height:260px;object-fit:cover;border-radius:8px;border:1px solid #27272a;display:block;margin-bottom:12px;" />'
+        if hero and hero.get("has_verified_photo") and hero.get("image_url")
+        else ""
+    )
+    hero_link = str(hero.get("link") or "").strip() if hero else ""
+    hero_src_html = (
+        f'<a href="{escape(hero_link)}" style="color:#ef4444;text-decoration:none;font-size:12px;font-weight:700;">Source &rarr;</a>'
+        if hero_link
+        else ""
     )
 
     drive_btn = (
-        f'<a href="{escape(drive_url)}" style="display:inline-block;padding:10px 16px;background:#18181b;color:#ffffff;text-decoration:none;border-radius:999px;font-weight:600;font-size:13px;border:1px solid #3f3f46;">Download 3-Page PDF</a>'
+        f'<a href="{escape(drive_url)}" style="display:inline-block;padding:11px 18px;margin:0 0 8px 0;background:#18181b;color:#ffffff;text-decoration:none;border-radius:999px;font-weight:600;font-size:13px;border:1px solid #3f3f46;">Download 3-Page PDF</a>'
         if drive_url
         else ""
     )
 
     html = f"""
-    <div style="font-family:Arial,sans-serif;max-width:640px;margin:0 auto;background:#09090b;color:#ffffff;padding:24px;border:1px solid #27272a;border-radius:12px;">
-      <div style="border-bottom:2px solid #dc2626;padding-bottom:12px;margin-bottom:16px;">
-        <span style="background:#dc2626;color:#ffffff;font-size:11px;font-weight:700;padding:3px 8px;border-radius:4px;">ELINITY DAILY EDITION</span>
-        <h1 style="margin:8px 0 2px;font-size:22px;color:#ffffff;">{escape(edition.get('edition_title') or 'Your Daily 3-Page Newspaper')}</h1>
-        <p style="margin:0;color:#a1a1aa;font-size:12px;">Prepared for {escape(user_name)} &bull; {escape(date_label)}</p>
-      </div>
-      <div style="background:#141417;border-left:3px solid #dc2626;padding:12px 14px;border-radius:6px;margin-bottom:18px;font-size:14px;line-height:1.5;color:#e4e4e7;">
-        {escape(edition.get('editor_note') or '')}
-      </div>
-      {f'<div style="margin-bottom:18px;"><div style="color:#ef4444;font-size:11px;font-weight:700;text-transform:uppercase;">Front Page Lead</div><h2 style="margin:4px 0 6px;font-size:18px;color:#ffffff;">{escape(hero.get("title") or "")}</h2><p style="margin:0;color:#d4d4d8;font-size:13px;line-height:1.5;">{escape(hero.get("summary") or "")}</p></div>' if hero else ''}
-      {f'<div style="margin-bottom:20px;"><div style="color:#a1a1aa;font-size:11px;font-weight:700;text-transform:uppercase;margin-bottom:8px;">Also on Page 1</div><ul style="padding-left:18px;margin:0;color:#e4e4e7;font-size:13px;">{brief_html}</ul></div>' if brief_html else ''}
-      <div style="display:flex;gap:10px;flex-wrap:wrap;">
-        <a href="{escape(web_url)}" style="display:inline-block;padding:11px 18px;background:#dc2626;color:#ffffff;text-decoration:none;border-radius:999px;font-weight:700;font-size:13px;">Open 3-Page Folding Newspaper &rarr;</a>
-        {drive_btn}
+    <div style="background:#050505;padding:16px 8px;font-family:Arial,Helvetica,sans-serif;box-sizing:border-box;width:100%;">
+      <div style="max-width:620px;width:100%;margin:0 auto;box-sizing:border-box;background:#0b0b0d;border:1px solid #27272a;border-top:4px solid #dc2626;border-radius:12px;padding:18px;word-wrap:break-word;overflow-wrap:anywhere;">
+        <table width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;table-layout:fixed;">
+            <tr>
+              <td style="padding-bottom:14px;border-bottom:2px solid #dc2626;">
+                <table width="100%" cellpadding="0" cellspacing="0" border="0">
+                  <tr>
+                    <td align="left" valign="middle">
+                      <img src="https://www.elinity.in/logo.png" alt="Elinity" height="32" style="height:32px;width:auto;display:block;" />
+                    </td>
+                    <td align="right" valign="middle" style="font-size:12px;color:#a1a1aa;">
+                      {escape(date_label)} &bull; 3-Page Edition
+                    </td>
+                  </tr>
+                </table>
+              </td>
+            </tr>
+            <tr><td style="height:16px;"></td></tr>
+            <tr>
+              <td style="background:#141417;border-left:3px solid #dc2626;padding:12px 14px;border-radius:6px;font-size:14px;line-height:1.55;color:#e4e4e7;">
+                <strong style="color:#ef4444;">Editor&apos;s Note:</strong> {escape(edition.get('editor_note') or '')}
+              </td>
+            </tr>
+            <tr><td style="height:18px;"></td></tr>
+            {f'<tr><td style="padding-bottom:18px;border-bottom:1px solid #27272a;">{hero_img_html}<div style="font-family:Georgia,serif;font-size:20px;font-weight:700;color:#ffffff;line-height:1.3;margin-bottom:8px;">{escape(hero.get("title") or "")}</div><div style="font-size:14px;color:#d4d4d8;line-height:1.55;margin-bottom:10px;">{escape(hero.get("summary") or "")}</div>{hero_src_html}</td></tr><tr><td style="height:16px;"></td></tr>' if hero else ''}
+            {f'<tr><td><table width="100%" cellpadding="0" cellspacing="0" border="0">{brief_html}</table></td></tr><tr><td style="height:14px;"></td></tr>' if brief_html else ''}
+            <tr>
+              <td>
+                <a href="{escape(web_url)}" style="display:inline-block;padding:11px 18px;margin:0 8px 8px 0;background:#dc2626;color:#ffffff;text-decoration:none;border-radius:999px;font-weight:700;font-size:13px;">Open 3-Page Newspaper &rarr;</a>{drive_btn}
+              </td>
+            </tr>
+        </table>
       </div>
     </div>
     """
