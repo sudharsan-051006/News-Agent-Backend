@@ -136,19 +136,98 @@ def verify_publisher_photo(article: Dict[str, Any], cache_dir: Path) -> Dict[str
     }
 
 
-def compose_3page_edition(
-    user_name: str,
+DEFAULT_RAGAI_URL = "https://sudharsan051006-movie-sentiment.hf.space"
+
+
+def _call_editorial_llm(prompt: str) -> Optional[Dict[str, Any]]:
+    """Call cloud RAGAI/Groq OpenAI-compatible endpoint or local Ollama for editorial planning."""
+    ragai_url = (os.getenv("RAGAI_API_URL") or DEFAULT_RAGAI_URL).strip().rstrip("/")
+    ragai_key = (os.getenv("RAGAI_API_KEY") or "").strip()
+    groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
+
+    endpoints = []
+    if groq_key:
+        endpoints.append((
+            "https://api.groq.com/openai/v1/chat/completions",
+            {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+            os.getenv("GROQ_MODEL", "llama-3.1-8b-instant"),
+        ))
+    if ragai_url:
+        headers = {"Content-Type": "application/json"}
+        if ragai_key:
+            headers["Authorization"] = f"Bearer {ragai_key}"
+        endpoints.append((
+            f"{ragai_url}/v1/chat/completions",
+            headers,
+            "Llama-3.2-3B-Instruct",
+        ))
+
+    for url, headers, model_name in endpoints:
+        try:
+            res = requests.post(
+                url,
+                headers=headers,
+                json={
+                    "model": model_name,
+                    "messages": [
+                        {"role": "system", "content": "You are an autonomous Newspaper Chief Editor. Always respond with valid JSON only."},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "temperature": 0.25,
+                    "max_tokens": 550,
+                },
+                timeout=35,
+            )
+            if res.status_code == 200:
+                content = (((res.json() or {}).get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                m = re.search(r"\{[\s\S]*\}", content)
+                if m:
+                    return json.loads(m.group(0))
+        except Exception:
+            continue
+
+    # Optional local Ollama fallback if running on PC
+    ollama_host = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+    try:
+        res = requests.post(
+            f"{ollama_host}/api/generate",
+            json={
+                "model": os.getenv("OLLAMA_MODEL", "llama3.2:3b"),
+                "prompt": prompt,
+                "format": "json",
+                "stream": False,
+                "options": {"temperature": 0.25, "num_predict": 550},
+            },
+            timeout=25,
+        )
+        if res.status_code == 200:
+            raw = (res.json() or {}).get("response") or ""
+            m = re.search(r"\{[\s\S]*\}", raw)
+            if m:
+                return json.loads(m.group(0))
+    except Exception:
+        pass
+    return None
+
+
+def _critique_and_repair_plan(
+    plan: Optional[Dict[str, Any]],
     stories: List[Dict[str, Any]],
+    photo_indices: List[int],
+    no_photo_indices: List[int],
+    user_name: str,
     interest_summary: Dict[str, List[str]],
     date_label: str,
 ) -> Dict[str, Any]:
-    """Arrange unique stories into 3 broadsheet pages using pre-built summaries & verified photos."""
+    """Self-critique gate: enforce zero duplicates, verified-photo hero placement, and clean editor note."""
     used = set()
     all_idxs = list(range(min(12, len(stories))))
-    photo_indices = [i for i in all_idxs if stories[i].get("has_verified_photo")]
-    no_photo_indices = [i for i in all_idxs if not stories[i].get("has_verified_photo")]
 
-    def pick_idx(require_photo: bool = False) -> Optional[int]:
+    def pick_idx(preferred: Any, require_photo: bool = False) -> Optional[int]:
+        if isinstance(preferred, int) and 0 <= preferred < len(stories) and preferred not in used:
+            if not require_photo or stories[preferred].get("has_verified_photo"):
+                used.add(preferred)
+                return preferred
         pool = photo_indices if require_photo else all_idxs
         for i in pool:
             if i not in used:
@@ -160,9 +239,15 @@ def compose_3page_edition(
                 return i
         return None
 
-    def pick_list(limit: int) -> List[int]:
+    def pick_list(raw_list: Any, limit: int) -> List[int]:
         out = []
-        # Prefer no-photo stories in text columns so photo stories save for hero slots
+        if isinstance(raw_list, list):
+            for x in raw_list:
+                if isinstance(x, int) and 0 <= x < len(stories) and x not in used:
+                    used.add(x)
+                    out.append(x)
+                    if len(out) >= limit:
+                        return out
         for i in no_photo_indices + all_idxs:
             if i not in used:
                 used.add(i)
@@ -171,13 +256,86 @@ def compose_3page_edition(
                     break
         return out
 
-    p1_lead = pick_idx(require_photo=bool(photo_indices))
-    p2_feat = pick_idx(require_photo=len(photo_indices) > 1)
-    p3_spot = pick_idx(require_photo=len(photo_indices) > 2)
+    p1_raw = (plan or {}).get("page1") or {}
+    p2_raw = (plan or {}).get("page2") or {}
+    p3_raw = (plan or {}).get("page3") or {}
 
-    p1_briefs = pick_list(3)
-    p2_stories = pick_list(3)
-    p3_bytes = pick_list(3)
+    p1_lead = pick_idx(p1_raw.get("lead_idx"), require_photo=bool(photo_indices))
+    p2_feat = pick_idx(p2_raw.get("feature_idx"), require_photo=len(photo_indices) > 1)
+    p3_spot = pick_idx(p3_raw.get("spotlight_idx"), require_photo=len(photo_indices) > 2)
+
+    p1_briefs = pick_list(p1_raw.get("brief_idxs"), 3)
+    p2_stories = pick_list(p2_raw.get("story_idxs"), 3)
+    p3_bytes = pick_list(p3_raw.get("quick_byte_idxs"), 3)
+
+    # Critic: reject editor_note if it leaks raw keyword lists or parentheses of tags
+    raw_note = str((plan or {}).get("editor_note") or "").strip()
+    leaked_kw = any(
+        kw.lower() in raw_note.lower()
+        for kw in (interest_summary.get("interests") or [])[:4]
+        if len(kw) >= 4
+    )
+    if not raw_note or len(raw_note) < 25 or leaked_kw or "(" in raw_note:
+        editor_note = (
+            f"Good morning, {user_name}. Today's 3-page edition was curated around your interests and reading preferences."
+        )
+    else:
+        editor_note = raw_note
+
+    return {
+        "edition_title": str((plan or {}).get("edition_title") or f"Elinity Daily • {date_label}").strip()[:90],
+        "editor_note": editor_note,
+        "p1_lead": p1_lead,
+        "p2_feat": p2_feat,
+        "p3_spot": p3_spot,
+        "p1_briefs": p1_briefs,
+        "p2_stories": p2_stories,
+        "p3_bytes": p3_bytes,
+    }
+
+
+def compose_3page_edition(
+    user_name: str,
+    stories: List[Dict[str, Any]],
+    interest_summary: Dict[str, List[str]],
+    date_label: str,
+) -> Dict[str, Any]:
+    """Agentic Chief Editor: Plan -> Arrange 3 pages -> Self-Critique & Repair."""
+    all_idxs = list(range(min(12, len(stories))))
+    photo_indices = [i for i in all_idxs if stories[i].get("has_verified_photo")]
+    no_photo_indices = [i for i in all_idxs if not stories[i].get("has_verified_photo")]
+
+    candidates_brief = [
+        {
+            "idx": i,
+            "title": stories[i].get("ai_headline") or stories[i].get("original_title") or "Untitled",
+            "has_verified_photo": bool(stories[i].get("has_verified_photo")),
+        }
+        for i in all_idxs
+    ]
+
+    prompt = (
+        f"Plan a 3-page newspaper for {user_name} ({date_label}).\n"
+        f"Reader's top topics: {', '.join(interest_summary.get('interests') or []) or 'general news'}.\n"
+        f"Disinterests to avoid: {', '.join(interest_summary.get('disinterests') or []) or 'none'}.\n"
+        f"Rules:\n"
+        f"1. Place verified-photo stories ({photo_indices}) in page1.lead_idx, page2.feature_idx, page3.spotlight_idx.\n"
+        f"2. Never repeat any idx across any page.\n"
+        f"3. Write a warm 2-sentence editor_note about today's edition WITHOUT listing raw keywords or category names.\n"
+        f"Stories: {json.dumps(candidates_brief, ensure_ascii=False)}\n"
+        f'Return JSON: {{"edition_title":"...","editor_note":"...","page1":{{"lead_idx":0,"brief_idxs":[1,2,3]}},"page2":{{"feature_idx":4,"story_idxs":[5,6,7]}},"page3":{{"spotlight_idx":8,"quick_byte_idxs":[9,10,11]}}}}'
+    )
+
+    raw_plan = _call_editorial_llm(prompt)
+    repaired = _critique_and_repair_plan(
+        raw_plan,
+        stories,
+        photo_indices,
+        no_photo_indices,
+        user_name,
+        interest_summary,
+        date_label,
+    )
 
     def serialize_story(idx: Optional[int], allow_photo: bool) -> Optional[Dict[str, Any]]:
         if idx is None or idx >= len(stories):
@@ -196,33 +354,29 @@ def compose_3page_edition(
             "local_image_path": s.get("local_image_path") if show_photo else None,
         }
 
-    default_note = (
-        f"Good morning, {user_name}. Today's 3-page edition was curated around your interests and reading preferences."
-    )
-
     return {
-        "edition_title": f"Elinity Daily • {date_label}",
-        "editor_note": default_note,
+        "edition_title": repaired["edition_title"],
+        "editor_note": repaired["editor_note"],
         "interests_used": interest_summary.get("interests") or [],
         "categories_used": interest_summary.get("categories") or [],
         "pages": [
             {
                 "page_number": 1,
                 "section": "FRONT PAGE • LEAD BRIEFING",
-                "hero": serialize_story(p1_lead, allow_photo=True),
-                "stories": [x for x in (serialize_story(i, allow_photo=False) for i in p1_briefs) if x],
+                "hero": serialize_story(repaired["p1_lead"], allow_photo=True),
+                "stories": [x for x in (serialize_story(i, allow_photo=False) for i in repaired["p1_briefs"]) if x],
             },
             {
                 "page_number": 2,
                 "section": "YOUR CORE INTERESTS • DEEP DIVE",
-                "hero": serialize_story(p2_feat, allow_photo=True),
-                "stories": [x for x in (serialize_story(i, allow_photo=False) for i in p2_stories) if x],
+                "hero": serialize_story(repaired["p2_feat"], allow_photo=True),
+                "stories": [x for x in (serialize_story(i, allow_photo=False) for i in repaired["p2_stories"]) if x],
             },
             {
                 "page_number": 3,
                 "section": "RADAR & QUICK BYTES",
-                "hero": serialize_story(p3_spot, allow_photo=True),
-                "stories": [x for x in (serialize_story(i, allow_photo=False) for i in p3_bytes) if x],
+                "hero": serialize_story(repaired["p3_spot"], allow_photo=True),
+                "stories": [x for x in (serialize_story(i, allow_photo=False) for i in repaired["p3_bytes"]) if x],
             },
         ],
     }
