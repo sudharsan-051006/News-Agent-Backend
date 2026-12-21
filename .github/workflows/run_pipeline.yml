@@ -8,7 +8,7 @@ on:
   workflow_dispatch:        # Manual trigger
 
 concurrency:
-  group: news-email-pipeline
+  group: elinity-global-pipeline-lock
   cancel-in-progress: false
 
 jobs:

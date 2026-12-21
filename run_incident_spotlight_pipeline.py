@@ -153,4 +153,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    from agents.pipeline_watchdog import record_pipeline_finish, record_pipeline_start
+
+    _t0 = time.time()
+    record_pipeline_start("hourly_shorts")
+    try:
+        main()
+        record_pipeline_finish("hourly_shorts", status="success", duration_seconds=time.time() - _t0)
+    except Exception as _exc:
+        record_pipeline_finish("hourly_shorts", status="failed", error=str(_exc), duration_seconds=time.time() - _t0)
+        raise

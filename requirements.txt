@@ -67,3 +67,4 @@ imageio-ffmpeg>=0.5.1
 psycopg2-binary>=2.9.9
 google-api-python-client>=2.100.0
 google-auth>=2.23.0
+reportlab>=4.0.0

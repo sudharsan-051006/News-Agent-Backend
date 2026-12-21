@@ -428,4 +428,14 @@ def run_pipeline():
 
 
 if __name__ == "__main__":
-    run_pipeline()
+    import time as _time
+    from agents.pipeline_watchdog import record_pipeline_finish, record_pipeline_start
+
+    _t0 = _time.time()
+    record_pipeline_start("news_pipeline")
+    try:
+        run_pipeline()
+        record_pipeline_finish("news_pipeline", status="success", duration_seconds=_time.time() - _t0)
+    except Exception as _exc:
+        record_pipeline_finish("news_pipeline", status="failed", error=str(_exc), duration_seconds=_time.time() - _t0)
+        raise

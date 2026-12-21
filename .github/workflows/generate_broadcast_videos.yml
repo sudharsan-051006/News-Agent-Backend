@@ -39,7 +39,7 @@ on:
           - 'sarvam'
 
 concurrency:
-  group: news-video-pipeline
+  group: elinity-global-pipeline-lock
   cancel-in-progress: false
 
 jobs:

@@ -12,7 +12,7 @@ on:
         default: 'Trend'
 
 concurrency:
-  group: news-backend-pipeline
+  group: elinity-global-pipeline-lock
   cancel-in-progress: false
 
 jobs:

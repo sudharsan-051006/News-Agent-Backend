@@ -22,7 +22,7 @@ on:
         default: false
 
 concurrency:
-  group: news-video-pipeline
+  group: elinity-global-pipeline-lock
   cancel-in-progress: false
 
 jobs:
