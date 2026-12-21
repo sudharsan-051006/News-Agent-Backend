@@ -35,6 +35,19 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Install and Start Ollama
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          ollama serve > /tmp/ollama.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -s http://127.0.0.1:11434/api/tags >/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+          ollama pull llama3.2:3b || true
+          ollama pull qwen2.5:3b || true
+
       - name: Generate and Send Daily 3-Page Newspapers
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -46,9 +59,8 @@ jobs:
           SMTP_PORT: ${{ secrets.SMTP_PORT || '587' }}
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
           GDRIVE_TOKEN_JSON: ${{ secrets.GDRIVE_TOKEN_JSON }}
-          RAGAI_API_URL: ${{ secrets.RAGAI_API_URL }}
-          RAGAI_API_KEY: ${{ secrets.RAGAI_API_KEY }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OLLAMA_HOST: 'http://127.0.0.1:11434'
+          OLLAMA_MODEL: 'llama3.2:3b'
         run: |
           TEST_ARG=""
           if [ -n "${{ github.event.inputs.test_email }}" ]; then
