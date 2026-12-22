@@ -62,8 +62,8 @@ jobs:
           EMAIL_USER: ${{ secrets.EMAIL_USER }}
           EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
           EMAIL_RECIPIENT: ${{ secrets.EMAIL_RECIPIENT }}
-          ENABLE_SIGNIFICANCE_GATE: "true"
-          CRITIC_APPROVAL_THRESHOLD: "8.5"
+          ENABLE_SIGNIFICANCE_GATE: "false"
+          CRITIC_APPROVAL_THRESHOLD: "6.0"
           MIN_TREND_VELOCITY_SCORE: "3.0"
           HF_HUB_DISABLE_SYMLINKS_WARNING: "1"
           TOKENIZERS_PARALLELISM: "false"
