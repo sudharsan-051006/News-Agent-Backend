@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -42,13 +43,65 @@ BAD_IMAGE_PATTERNS = (
     "sprite",
     "placeholder",
     "default-og",
+    "default_og",
+    "default-image",
     "default_image",
+    "/theme/images/",
+    "og-image.",
+    "og_image.",
+    "fallback",
+    "no-image",
+    "no_image",
+    "noimage",
+    "crest",
+    "emblem",
+    "masthead",
     "avatar",
     "1x1",
     "pixel",
     "blank.",
+    "dummy",
+    "missing",
+    ".svg",
     "data:image",
 )
+
+
+def _looks_like_logo_or_placeholder(im: Image.Image) -> bool:
+    """Reject flat-background logos, publisher crests, and monochrome emblems."""
+    try:
+        import numpy as np
+
+        thumb = im.convert("RGB").resize((120, 80))
+        arr = np.asarray(thumb, dtype=np.int16)
+
+        # Quantize into coarse RGB buckets to measure dominant flat background area
+        quant = (arr // 12).reshape(-1, 3)
+        _, counts = np.unique(quant, axis=0, return_counts=True)
+        dominant_ratio = float(counts.max()) / float(quant.shape[0])
+
+        # Outer 4px border uniformity check
+        border = np.concatenate(
+            [
+                arr[:4, :, :].reshape(-1, 3),
+                arr[-4:, :, :].reshape(-1, 3),
+                arr[:, :4, :].reshape(-1, 3),
+                arr[:, -4:, :].reshape(-1, 3),
+            ],
+            axis=0,
+        )
+        border_std = float(border.std(axis=0).mean())
+
+        if dominant_ratio >= 0.48 and border_std < 14.0:
+            return True
+
+        # Monochrome/grayscale line-art or emblem on flat background
+        sat = float((arr.max(axis=2) - arr.min(axis=2)).mean())
+        if sat < 10.0 and dominant_ratio >= 0.38:
+            return True
+    except Exception:
+        return False
+    return False
 
 
 def _is_suspect_image_url(url: str) -> bool:
@@ -84,6 +137,109 @@ def _extract_og_image(article_url: str) -> Optional[str]:
         return None
 
 
+_AVAILABLE_OLLAMA_MODELS: Optional[set] = None
+
+
+def _get_available_ollama_models(ollama_host: str) -> set:
+    global _AVAILABLE_OLLAMA_MODELS
+    if _AVAILABLE_OLLAMA_MODELS is not None:
+        return _AVAILABLE_OLLAMA_MODELS
+    try:
+        resp = requests.get(f"{ollama_host}/api/tags", timeout=3)
+        if resp.status_code == 200:
+            models = {
+                str(m.get("name") or "").strip()
+                for m in (resp.json().get("models") or [])
+                if m.get("name")
+            }
+            _AVAILABLE_OLLAMA_MODELS = models
+            return models
+    except Exception:
+        pass
+    _AVAILABLE_OLLAMA_MODELS = set()
+    return _AVAILABLE_OLLAMA_MODELS
+
+
+def _inspect_image_with_vision_llm(im: Image.Image, headline: str) -> Optional[Dict[str, Any]]:
+    """Use local Ollama vision model (qwen2.5vl:3b -> moondream) to describe image & reject news logos."""
+    ollama_host = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+    available = _get_available_ollama_models(ollama_host)
+    if not available:
+        return None
+
+    primary_vision = os.getenv("OLLAMA_VISION_MODEL", "qwen2.5vl:3b")
+    candidates = []
+    for m_name in [primary_vision, "qwen2.5vl:3b", "moondream:latest", "moondream", "gemma4:e4b"]:
+        if m_name and m_name not in candidates:
+            if m_name in available or any(a.startswith(m_name.split(":")[0]) for a in available):
+                candidates.append(m_name)
+
+    if not candidates:
+        return None
+
+    try:
+        thumb = im.convert("RGB").copy()
+        thumb.thumbnail((512, 512))
+        buf = BytesIO()
+        thumb.save(buf, format="JPEG", quality=82)
+        img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return None
+
+    prompt = (
+        "You are a photo verification tool for a newspaper editor.\n"
+        f'Headline: "{headline[:140]}"\n'
+        "Inspect this image and return strict JSON only:\n"
+        '{"description": "1 short sentence describing what is literally shown", '
+        '"is_logo_or_graphic": true_or_false, "matches_headline": true_or_false}\n'
+        "Rules:\n"
+        "- Set is_logo_or_graphic=true if the image is a news channel logo, publisher crest/emblem, "
+        "brand watermark, text banner, icon, or placeholder graphic (e.g. The Hindu, NDTV, BBC, Reuters, ANI, Times of India).\n"
+        "- Set is_logo_or_graphic=false ONLY if it is a real photograph, scene, person, product, or article screenshot.\n"
+        "- Set matches_headline=false if it is completely unrelated to the headline."
+    )
+
+    for model_name in candidates:
+        try:
+            res = requests.post(
+                f"{ollama_host}/api/generate",
+                json={
+                    "model": model_name,
+                    "prompt": prompt,
+                    "images": [img_b64],
+                    "stream": False,
+                    "format": "json",
+                    "think": False,
+                    "options": {"temperature": 0.0, "num_predict": 220},
+                },
+                timeout=45,
+            )
+            if res.status_code != 200:
+                continue
+            body = res.json() or {}
+            raw = str(body.get("response") or body.get("thinking") or "").strip()
+            match = re.search(r"\{.*\}", raw, re.DOTALL)
+            if not match:
+                continue
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, dict):
+                desc = str(parsed.get("description") or "").strip()[:180]
+                is_logo = bool(parsed.get("is_logo_or_graphic", False))
+                matches = bool(parsed.get("matches_headline", True))
+                print(
+                    f"👁️ Vision[{model_name}] '{headline[:45]}': "
+                    f"logo={is_logo}, match={matches} | {desc}"
+                )
+                return {
+                    "is_logo_or_graphic": is_logo,
+                    "matches_headline": matches,
+                    "description": desc,
+                }
+        except Exception:
+            continue
+    return None
+
+
 def verify_publisher_photo(article: Dict[str, Any], cache_dir: Path) -> Dict[str, Any]:
     """Verify the publisher's own image_url or og:image; never guess random stock photos."""
     candidates = []
@@ -117,6 +273,12 @@ def verify_publisher_photo(article: Dict[str, Any], cache_dir: Path) -> Dict[str
                 ratio = w / max(1, h)
                 if ratio < 0.7 or ratio > 3.2:
                     continue
+                if _looks_like_logo_or_placeholder(im):
+                    continue
+                headline = str(article.get("ai_headline") or article.get("original_title") or "").strip()
+                vision = _inspect_image_with_vision_llm(im, headline)
+                if vision and vision.get("is_logo_or_graphic"):
+                    continue
                 rgb = im.convert("RGB")
                 safe_stem = re.sub(r"[^a-zA-Z0-9_-]", "", str(article.get("id") or abs(hash(img_url))))[:24]
                 out_path = cache_dir / f"np_{safe_stem}.jpg"
@@ -125,6 +287,7 @@ def verify_publisher_photo(article: Dict[str, Any], cache_dir: Path) -> Dict[str
                     "has_verified_photo": True,
                     "verified_image_url": img_url,
                     "local_image_path": str(out_path),
+                    "image_description": (vision or {}).get("description"),
                 }
         except Exception:
             continue
