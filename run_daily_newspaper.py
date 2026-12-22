@@ -92,6 +92,20 @@ def run_daily_newspapers(test_email: str | None = None, skip_email: bool = False
 
     photo_memo: Dict[str, Dict[str, Any]] = {}
     drive_cache: Dict[tuple, tuple] = {}
+    email_prefs_by_user: Dict[str, bool] = {}
+    try:
+        pref_res = (
+            supabase.table("user_interest_profiles")
+            .select("user_id, daily_newspaper_email_enabled")
+            .execute()
+        )
+        for row in pref_res.data or []:
+            row_uid = row.get("user_id")
+            if row_uid is not None and row.get("daily_newspaper_email_enabled") is not None:
+                email_prefs_by_user[str(row_uid)] = bool(row.get("daily_newspaper_email_enabled"))
+    except Exception as pref_err:
+        print(f"⚠️ Could not load daily_newspaper_email_enabled preferences (defaulting to True): {pref_err}")
+
     sent = 0
 
     for user in users:
@@ -210,7 +224,8 @@ def run_daily_newspapers(test_email: str | None = None, skip_email: bool = False
             except Exception as db_err:
                 print(f"⚠️ Could not save daily_newspapers row for {email}: {db_err}")
 
-        if not skip_email:
+        user_email_enabled = email_prefs_by_user.get(str(uid), True) if uid else True
+        if not skip_email and user_email_enabled:
             if send_newspaper_email(
                 to_email=email,
                 user_name=user_name,
@@ -220,6 +235,8 @@ def run_daily_newspapers(test_email: str | None = None, skip_email: bool = False
                 date_label=date_label,
             ):
                 sent += 1
+        elif not skip_email and not user_email_enabled:
+            print(f"⏭️ Skipping daily newspaper email for {email} (opted out by user)")
 
     print(f"🗞️ Daily Newspaper run complete for {edition_date}. Delivered: {sent}/{len(users)}")
 
