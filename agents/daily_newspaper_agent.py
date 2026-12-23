@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
+from public_http import safe_get
 from PIL import Image
 
 from agents.user_interest_ranker import (
@@ -115,7 +116,7 @@ def _extract_og_image(article_url: str) -> Optional[str]:
     if not article_url or not article_url.startswith(("http://", "https://")):
         return None
     try:
-        resp = requests.get(
+        resp = safe_get(
             article_url,
             timeout=6,
             headers={"User-Agent": "Mozilla/5.0 (compatible; ElinityBot/1.0)"},
@@ -253,7 +254,7 @@ def verify_publisher_photo(article: Dict[str, Any], cache_dir: Path) -> Dict[str
 
     for img_url in candidates:
         try:
-            resp = requests.get(
+            resp = safe_get(
                 img_url,
                 timeout=8,
                 headers={"User-Agent": "Mozilla/5.0 (compatible; ElinityBot/1.0)"},
@@ -637,31 +638,24 @@ def render_3page_newspaper_pdf(edition: Dict[str, Any], out_pdf_path: Path, date
     return out_pdf_path
 
 
-def upload_newspaper_pdf_to_drive(pdf_path: Path, folder_id: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
-    """Upload the 3-page PDF to Google Drive (Newspapers subfolder if available)."""
+def upload_newspaper_pdf_to_drive(pdf_path: Path, folder_id: Optional[str] = None, recipient_email: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+    """Upload to the account's private root and share only with the recipient.
+
+    folder_id is retained for caller compatibility but public broadcast folders
+    are deliberately not used for personalized documents.
+    """
     try:
+        if not recipient_email:
+            raise ValueError("A newspaper recipient is required")
         from googleapiclient.http import MediaFileUpload
         svc = _get_drive_service(str(ROOT_DIR / "credentials.json"))
         if not svc:
             return None, None
-        raw_parent = (folder_id or os.getenv("GDRIVE_FOLDER_ID") or "").strip()
-        if not raw_parent:
-            return None, None
-        m_folder = re.search(r"/folders/([a-zA-Z0-9_-]+)", raw_parent)
-        parent_id = m_folder.group(1) if m_folder else raw_parent
-
-        # Find or create 'Newspapers' subfolder inside GDRIVE_FOLDER_ID
-        sub_id = parent_id
-        q = f"'{parent_id}' in parents and name = 'Newspapers' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
-        found = svc.files().list(q=q, fields="files(id)").execute().get("files", [])
-        if found:
-            sub_id = found[0]["id"]
-        else:
-            created = svc.files().create(
-                body={"name": "Newspapers", "mimeType": "application/vnd.google-apps.folder", "parents": [parent_id]},
-                fields="id",
-            ).execute()
-            sub_id = created.get("id") or parent_id
+        # Use the account's private root, not a possibly public broadcast folder.
+        # Personalized editions may contain owner-only RSS stories. Parent
+        # permissions must never make them public or visible to other readers.
+        # Do not reuse a folder whose inherited permissions may have changed.
+        sub_id = "root"
 
         media = MediaFileUpload(str(pdf_path), mimetype="application/pdf", resumable=True)
         uploaded = svc.files().create(
@@ -671,7 +665,11 @@ def upload_newspaper_pdf_to_drive(pdf_path: Path, folder_id: Optional[str] = Non
         ).execute()
         file_id = uploaded.get("id")
         if file_id:
-            svc.permissions().create(fileId=file_id, body={"type": "anyone", "role": "reader"}).execute()
+            svc.permissions().create(
+                fileId=file_id,
+                body={"type": "user", "role": "reader", "emailAddress": recipient_email},
+                sendNotificationEmail=False,
+            ).execute()
         return file_id, uploaded.get("webViewLink") or (f"https://drive.google.com/file/d/{file_id}/view" if file_id else None)
     except Exception as exc:
         print(f"⚠️ [Newspaper Drive Upload] {exc}")

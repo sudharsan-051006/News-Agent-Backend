@@ -1,3 +1,4 @@
+from public_http import safe_get
 
 import os
 import re
@@ -164,7 +165,7 @@ def _fetch_article_body_text(url: str, max_chars: int = 1800) -> str:
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
             )
         }
-        resp = requests.get(url, headers=headers, timeout=5)
+        resp = safe_get(url, headers=headers, timeout=5)
         if resp.status_code != 200:
             return ""
         soup = BeautifulSoup(resp.text, "html.parser")

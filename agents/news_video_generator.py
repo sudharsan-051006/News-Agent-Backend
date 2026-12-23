@@ -314,11 +314,11 @@ def download_and_prepare_image(url: str, cache_path: str, target_w: int = 1280, 
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            req = urllib.request.Request(url, headers=BROWSER_HEADERS)
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = resp.read()
-                with open(cache_path, "wb") as f:
-                    f.write(data)
+            from public_http import safe_get
+            resp = safe_get(url, headers=BROWSER_HEADERS, timeout=10)
+            resp.raise_for_status()
+            with open(cache_path, "wb") as f:
+                f.write(resp.content)
         except Exception as exc:
             print(f"⚠️ Image download failed for {url[:50]}: {exc}")
             return create_placeholder_image("News Image Update", target_w, target_h)

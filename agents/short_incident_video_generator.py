@@ -22,6 +22,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from public_http import safe_get
 from dotenv import load_dotenv
 load_dotenv(ROOT_DIR / ".env")
 
@@ -83,7 +84,7 @@ def download_and_cache_photo(url: str, out_dir: Path, idx: int) -> Optional[str]
             "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
             "Referer": "https://www.google.com/",
         }
-        resp = requests.get(url, headers=headers, timeout=10)
+        resp = safe_get(url, headers=headers, timeout=10)
         resp.raise_for_status()
         arr = np.asarray(bytearray(resp.content), dtype=np.uint8)
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)

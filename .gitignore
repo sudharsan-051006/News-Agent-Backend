@@ -8,3 +8,7 @@ outputs/
 credentials.json
 token.json
 ollama.log
+*.sql
+# Security review staging and deployable migration
+.security_review/
+!migrations/security_hardening.sql

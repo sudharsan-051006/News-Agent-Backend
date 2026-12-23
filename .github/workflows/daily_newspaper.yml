@@ -51,6 +51,7 @@ jobs:
 
       - name: Generate and Send Daily 3-Page Newspapers
         env:
+          TEST_EMAIL_INPUT: ${{ github.event.inputs.test_email }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY || secrets.SUPABASE_SERVICE_ROLE_KEY }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
@@ -64,8 +65,8 @@ jobs:
           OLLAMA_MODEL: 'llama3.2:3b'
           OLLAMA_VISION_MODEL: 'qwen2.5vl:3b'
         run: |
-          TEST_ARG=""
-          if [ -n "${{ github.event.inputs.test_email }}" ]; then
-            TEST_ARG="--test-email ${{ github.event.inputs.test_email }}"
+          TEST_ARGS=()
+          if [ -n "$TEST_EMAIL_INPUT" ]; then
+            TEST_ARGS=(--test-email "$TEST_EMAIL_INPUT")
           fi
-          python run_daily_newspaper.py $TEST_ARG
+          python run_daily_newspaper.py "${TEST_ARGS[@]}"

@@ -177,14 +177,15 @@ def run_daily_newspapers(test_email: str | None = None, skip_email: bool = False
         )
 
         # Reuse the same PDF & Google Drive file if two users get the exact same 12 ranked articles
-        cache_key = tuple(str(a.get("link") or a.get("ai_headline") or "") for a in enriched[:12])
+        cache_key = (uid or email,) + tuple(str(a.get("link") or a.get("ai_headline") or "") for a in enriched[:12])
         if cache_key in drive_cache:
             drive_file_id, drive_url = drive_cache[cache_key]
         else:
-            safe_user = "".join(c for c in user_name if c.isalnum() or c in ("-", "_"))[:24] or "reader"
+            import hashlib
+            safe_user = hashlib.sha256(str(uid or email).encode()).hexdigest()[:24]
             pdf_path = out_dir / f"Elinity_Daily_{edition_date}_{safe_user}.pdf"
             render_3page_newspaper_pdf(edition, pdf_path, date_label=date_label)
-            drive_file_id, drive_url = upload_newspaper_pdf_to_drive(pdf_path)
+            drive_file_id, drive_url = upload_newspaper_pdf_to_drive(pdf_path, recipient_email=email)
             drive_cache[cache_key] = (drive_file_id, drive_url)
 
         newspaper_id = None

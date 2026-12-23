@@ -11,6 +11,10 @@ Provides REST endpoints for:
 import os
 import json
 import logging
+import re
+import asyncio
+import time
+from uuid import uuid4
 from datetime import datetime, timezone
 from pathlib import Path
 from dotenv import load_dotenv
@@ -27,6 +31,7 @@ load_dotenv(dotenv_path=env_path)
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://atonkzxonfemlctmtdvo.supabase.co")
 SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_KEY", "")
 BUCKET_NAME = "news_videos"
+INTERACTIONS_BUCKET = "broadcast_interactions"
 
 supabase_admin = None
 if SUPABASE_URL and SUPABASE_KEY:
@@ -38,9 +43,12 @@ if SUPABASE_URL and SUPABASE_KEY:
 
 # In-memory fast cache with fallback persistence to Supabase Storage
 _INTERACTIONS_CACHE = {}
+_REQUEST_WINDOWS = {}
 
 
 def _clean_storage_key(video_name_or_id: str) -> str:
+    if not isinstance(video_name_or_id, str) or not re.fullmatch(r"[\w][\w. :+-]{0,199}", video_name_or_id) or ".." in video_name_or_id:
+        raise web.HTTPBadRequest(text="Invalid video name")
     cleaned = (video_name_or_id or "default").replace(".mp4", "")
     return f"interactions/{cleaned}_interactions.json"
 
@@ -58,11 +66,21 @@ def _load_interactions_from_storage(storage_key: str) -> dict:
         return default_data
 
     try:
-        data_bytes = supabase_admin.storage.from_(BUCKET_NAME).download(storage_key)
+        bucket = supabase_admin.storage.get_bucket(INTERACTIONS_BUCKET)
+        is_public = bucket.get("public") if isinstance(bucket, dict) else getattr(bucket, "public", True)
+        if is_public:
+            raise web.HTTPServiceUnavailable(text="Interaction bucket must be private")
+        data_bytes = supabase_admin.storage.from_(INTERACTIONS_BUCKET).download(storage_key)
         parsed = json.loads(data_bytes.decode("utf-8"))
         return {**default_data, **parsed}
-    except Exception:
-        return default_data
+    except Exception as exc:
+        code = getattr(exc, "status", None) or getattr(exc, "status_code", None)
+        if str(code) == "404":
+            # Missing objects are expected. A missing bucket must instead fail
+            # closed until the security migration has provisioned it.
+            if "bucket" in locals():
+                return default_data
+        raise web.HTTPServiceUnavailable(text="Interaction storage unavailable") from exc
 
 
 def _save_interactions_to_storage(storage_key: str, data: dict):
@@ -70,21 +88,94 @@ def _save_interactions_to_storage(storage_key: str, data: dict):
         return
     try:
         payload = json.dumps(data, indent=2).encode("utf-8")
-        supabase_admin.storage.from_(BUCKET_NAME).upload(
+        supabase_admin.storage.from_(INTERACTIONS_BUCKET).upload(
             storage_key,
             payload,
             file_options={"upsert": "true", "content-type": "application/json"},
         )
     except Exception as e:
-        logger.warning(f"Could not persist interactions to Supabase storage {storage_key}: {e}")
+        _INTERACTIONS_CACHE.pop(storage_key, None)
+        logger.warning("Could not persist interactions")
+        raise web.HTTPServiceUnavailable(text="Interaction storage unavailable") from e
 
 
 def _cors_headers():
     return {
-        "Access-Control-Allow-Origin": "*",
         "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type, Authorization",
     }
+
+
+@web.middleware
+async def security_boundary(request, handler):
+    origin = request.headers.get("Origin")
+    allowed = {s.strip() for s in os.getenv("BROADCAST_ALLOWED_ORIGINS", "http://localhost:5173,http://localhost:3000").split(",") if s.strip()}
+    try:
+        if origin and origin not in allowed:
+            raise web.HTTPForbidden(text="Origin not allowed")
+        if request.method != "OPTIONS":
+            if not supabase_admin:
+                raise web.HTTPServiceUnavailable(text="Authentication unavailable")
+            scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+            if scheme.lower() != "bearer" or not token.strip() or len(token) > 8192:
+                raise web.HTTPUnauthorized(text="Bearer token required")
+            try:
+                result = await asyncio.to_thread(supabase_admin.auth.get_user, token.strip())
+                user = result.user
+                if not user or not user.id:
+                    raise ValueError("Missing user")
+            except Exception:
+                raise web.HTTPUnauthorized(text="Invalid or expired bearer token")
+            request["user_id"] = str(user.id)
+            now = time.monotonic()
+            for key, (started, _) in list(_REQUEST_WINDOWS.items()):
+                if now - started >= 60:
+                    del _REQUEST_WINDOWS[key]
+            identity = request["user_id"]
+            if identity not in _REQUEST_WINDOWS and len(_REQUEST_WINDOWS) >= 4096:
+                raise web.HTTPTooManyRequests()
+            started, count = _REQUEST_WINDOWS.get(identity, (now, 0))
+            if count >= 120:
+                raise web.HTTPTooManyRequests()
+            _REQUEST_WINDOWS[identity] = (started, count + 1)
+            metadata = user.user_metadata or {}
+            request["username"] = str(metadata.get("display_name") or metadata.get("full_name") or "Viewer")[:80]
+            # Validate untrusted JSON before handlers use it. request.json() can
+            # be called again because aiohttp caches the request bytes.
+            if request.can_read_body:
+                try:
+                    body = await request.json()
+                except web.HTTPRequestEntityTooLarge:
+                    raise
+                except Exception:
+                    raise web.HTTPBadRequest(text="Invalid JSON")
+                if not isinstance(body, dict):
+                    raise web.HTTPBadRequest(text="JSON object required")
+                for key in ("video_id", "video_name", "comment_id", "content", "title", "summary", "duration", "videoUrl", "thumbnailUrl"):
+                    if key in body and (not isinstance(body[key], str) or len(body[key]) > 4000):
+                        raise web.HTTPBadRequest(text="Invalid field: " + key)
+                for key in ("video_id", "video_name"):
+                    if body.get(key):
+                        _clean_storage_key(body[key])
+                for key in ("videoUrl", "thumbnailUrl"):
+                    if body.get(key):
+                        from urllib.parse import urlsplit
+                        parsed = urlsplit(body[key])
+                        if parsed.scheme not in ("https", "http") or not parsed.hostname or parsed.username:
+                            raise web.HTTPBadRequest(text="Invalid media URL")
+            # Bound cached objects; storage is the persistent source of truth.
+            if len(_INTERACTIONS_CACHE) >= 256:
+                _INTERACTIONS_CACHE.clear()
+        response = await handler(request)
+    except web.HTTPException as exc:
+        response = web.json_response({"error": exc.reason}, status=exc.status)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    if origin in allowed:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Vary"] = "Origin"
+        response.headers.update(_cors_headers())
+    return response
 
 
 async def handle_options(request):
@@ -94,8 +185,8 @@ async def handle_options(request):
 async def get_interactions(request):
     video_id = request.query.get("video_id", "top25_latest")
     video_name = request.query.get("video_name", f"{video_id}.mp4")
-    user_id = request.query.get("user_id", "")
-    username = request.query.get("username", "")
+    user_id = request["user_id"]
+    username = request["username"]
 
     storage_key = _clean_storage_key(video_name or video_id)
     if storage_key not in _INTERACTIONS_CACHE:
@@ -103,8 +194,8 @@ async def get_interactions(request):
 
     data = _INTERACTIONS_CACHE[storage_key]
 
-    has_liked = user_id in data.get("liked_users", []) or username in data.get("liked_users", [])
-    has_disliked = user_id in data.get("disliked_users", []) or username in data.get("disliked_users", [])
+    has_liked = user_id in data.get("liked_users", [])
+    has_disliked = user_id in data.get("disliked_users", [])
 
     return web.json_response(
         {
@@ -115,7 +206,7 @@ async def get_interactions(request):
             "has_disliked": has_disliked,
             "shares_count": data.get("shares_count", 0),
             "views_count": data.get("views_count", 0),
-            "comments": data.get("comments", []),
+            "comments": [{k: v for k, v in c.items() if k != "liked_users"} for c in data.get("comments", [])],
         },
         headers=_cors_headers(),
     )
@@ -129,8 +220,8 @@ async def toggle_like(request):
 
     video_id = body.get("video_id", "top25_latest")
     video_name = body.get("video_name", f"{video_id}.mp4")
-    user_id = body.get("user_id", "guest_user")
-    username = body.get("username", "Broadcast Viewer")
+    user_id = request["user_id"]
+    username = request["username"]
     like_action = body.get("like", True)  # True = like, False = unlike
 
     storage_key = _clean_storage_key(video_name or video_id)
@@ -176,9 +267,9 @@ async def add_comment(request):
 
     video_id = body.get("video_id", "top25_latest")
     video_name = body.get("video_name", f"{video_id}.mp4")
-    user_id = body.get("user_id", "guest")
-    username = body.get("username", "Viewer")
-    handle = body.get("handle") or f"@{username.lower().replace(' ', '_')}"
+    user_id = request["user_id"]
+    username = request["username"]
+    handle = f"@{username.lower().replace(' ', '_')}"
     content = (body.get("content") or "").strip()
 
     if not content:
@@ -189,7 +280,9 @@ async def add_comment(request):
         _INTERACTIONS_CACHE[storage_key] = _load_interactions_from_storage(storage_key)
 
     data = _INTERACTIONS_CACHE[storage_key]
-    comment_id = f"c_{int(datetime.now(timezone.utc).timestamp() * 1000)}"
+    comment_id = f"c_{uuid4().hex}"
+    if len(data.get("comments", [])) >= 1000:
+        raise web.HTTPConflict(text="Comment limit reached")
 
     new_comment = {
         "id": comment_id,
@@ -220,8 +313,8 @@ async def edit_comment(request):
     video_id = body.get("video_id", "top25_latest")
     video_name = body.get("video_name", f"{video_id}.mp4")
     comment_id = body.get("comment_id")
-    user_id = body.get("user_id", "")
-    username = body.get("username", "")
+    user_id = request["user_id"]
+    username = request["username"]
     new_content = (body.get("content") or "").strip()
 
     if not comment_id or not new_content:
@@ -239,6 +332,8 @@ async def edit_comment(request):
 
     for c in comments:
         if c.get("id") == comment_id:
+            if c.get("user_id") != user_id:
+                raise web.HTTPForbidden(text="Only the author may edit this comment")
             c["content"] = new_content
             c["is_edited"] = True
             c["updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -273,6 +368,11 @@ async def delete_comment(request):
         _INTERACTIONS_CACHE[storage_key] = _load_interactions_from_storage(storage_key)
 
     data = _INTERACTIONS_CACHE[storage_key]
+    target = next((c for c in data.get("comments", []) if c.get("id") == comment_id), None)
+    if not target:
+        raise web.HTTPNotFound(text="Comment not found")
+    if target.get("user_id") != request["user_id"]:
+        raise web.HTTPForbidden(text="Only the author may delete this comment")
     data["comments"] = [c for c in data.get("comments", []) if c.get("id") != comment_id]
     _INTERACTIONS_CACHE[storage_key] = data
     _save_interactions_to_storage(storage_key, data)
@@ -335,7 +435,7 @@ async def save_broadcast_video(request):
     except Exception:
         return web.json_response({"error": "Invalid JSON"}, status=400, headers=_cors_headers())
 
-    user_id = body.get("user_id")
+    user_id = request["user_id"]
     video_id = body.get("video_id")
     video_name = body.get("video_name") or f"{video_id}.mp4"
     title = body.get("title", "Broadcast Bulletin")
@@ -369,7 +469,8 @@ async def save_broadcast_video(request):
                 on_conflict="user_id,story_id",
             ).execute()
         except Exception as e:
-            logger.warning(f"Could not persist to Supabase saved_stories: {e}")
+            logger.warning("Could not persist saved story")
+            raise web.HTTPServiceUnavailable(text="Saved stories unavailable") from e
 
     return web.json_response(
         {"success": True, "saved_story": story_data, "video_name": video_name},
@@ -383,7 +484,7 @@ async def remove_saved_broadcast_video(request):
     except Exception:
         body = {}
 
-    user_id = body.get("user_id")
+    user_id = request["user_id"]
     video_id = body.get("video_id")
     story_id = f"broadcast_{video_id}"
 
@@ -391,13 +492,14 @@ async def remove_saved_broadcast_video(request):
         try:
             supabase_admin.table("saved_stories").delete().eq("user_id", user_id).eq("story_id", story_id).execute()
         except Exception as e:
-            logger.warning(f"Could not delete from Supabase saved_stories: {e}")
+            logger.warning("Could not delete saved story")
+            raise web.HTTPServiceUnavailable(text="Saved stories unavailable") from e
 
     return web.json_response({"success": True, "removed": story_id}, headers=_cors_headers())
 
 
 async def list_saved_broadcast_videos(request):
-    user_id = request.query.get("user_id")
+    user_id = request["user_id"]
     if not supabase_admin or not user_id or user_id == "guest_user":
         return web.json_response({"saved_broadcasts": []}, headers=_cors_headers())
 
@@ -416,12 +518,12 @@ async def list_saved_broadcast_videos(request):
                 saved_items.append(sd)
         return web.json_response({"saved_broadcasts": saved_items}, headers=_cors_headers())
     except Exception as e:
-        logger.error(f"Error fetching saved broadcasts: {e}")
-        return web.json_response({"saved_broadcasts": []}, headers=_cors_headers())
+        logger.error("Error fetching saved broadcasts")
+        raise web.HTTPServiceUnavailable(text="Saved stories unavailable") from e
 
 
 def create_app():
-    app = web.Application()
+    app = web.Application(middlewares=[security_boundary], client_max_size=32 * 1024)
     app.router.add_route("OPTIONS", "/{tail:.*}", handle_options)
     app.router.add_get("/api/broadcast/interactions", get_interactions)
     app.router.add_post("/api/broadcast/like", toggle_like)

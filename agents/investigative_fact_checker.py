@@ -22,6 +22,7 @@ from dotenv import load_dotenv
 load_dotenv(ROOT_DIR / ".env")
 
 import requests
+from public_http import safe_get
 from bs4 import BeautifulSoup
 try:
     from ddgs import DDGS
@@ -140,7 +141,7 @@ def _scrape_clean_article_text(url: str, max_chars: int = 1500) -> str:
         if any(b in domain for b in BLOCKED_DOMAINS):
             return ""
 
-        res = requests.get(url, headers=BROWSER_HEADERS, timeout=6)
+        res = safe_get(url, headers=BROWSER_HEADERS, timeout=6)
         if res.status_code != 200:
             return ""
 

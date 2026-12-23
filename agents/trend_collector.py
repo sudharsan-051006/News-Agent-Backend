@@ -13,6 +13,7 @@ from urllib.parse import urljoin, urlparse
 
 import feedparser
 import requests
+from public_http import safe_get
 
 from agents.trend_detector import publisher_from_feed
 
@@ -132,7 +133,7 @@ def fetch_trend_articles(sources: list[dict]) -> list[dict]:
         if not feed_url:
             continue
         try:
-            response = session.get(feed_url, timeout=TIMEOUT_SECONDS)
+            response = safe_get(feed_url, headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT_SECONDS)
             response.raise_for_status()
             feed = feedparser.parse(response.content)
         except (requests.RequestException, ValueError) as exc:

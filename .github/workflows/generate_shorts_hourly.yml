@@ -77,6 +77,9 @@ jobs:
 
       - name: Generate 60-Second News Short Spotlight Video
         env:
+          SHORT_LIMIT: ${{ github.event.inputs.limit || '1' }}
+          MIN_VELOCITY: ${{ github.event.inputs.min_velocity || '1.2' }}
+          FORCE_INPUT: ${{ github.event.inputs.force }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY || secrets.SUPABASE_SERVICE_ROLE_KEY }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
@@ -88,12 +91,12 @@ jobs:
           OLLAMA_MODEL: 'llama3.2:3b'
         run: |
           FORCE_FLAG=""
-          if [ "${{ github.event.inputs.force }}" = "true" ]; then
+          if [ "$FORCE_INPUT" = "true" ]; then
             FORCE_FLAG="--force"
           fi
           python run_incident_spotlight_pipeline.py \
-            --limit ${{ github.event.inputs.limit || '1' }} \
-            --min-velocity ${{ github.event.inputs.min_velocity || '1.2' }} \
+            --limit "$SHORT_LIMIT" \
+            --min-velocity "$MIN_VELOCITY" \
             $FORCE_FLAG
 
       - name: Archive Generated Short Video Artifacts

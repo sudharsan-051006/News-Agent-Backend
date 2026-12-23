@@ -7,6 +7,7 @@ from urllib.parse import urljoin, urlparse
 import dateutil.parser
 import feedparser
 import requests
+from public_http import safe_get, UnsafeURL
 from bs4 import BeautifulSoup
 
 
@@ -295,7 +296,7 @@ def extract_article_image(article_url):
 
     # Direct request; some publishers block automated access with 403.
     try:
-        response = requests.get(
+        response = safe_get(
             article_url,
             headers=HTTP_HEADERS,
             timeout=REQUEST_TIMEOUT,
@@ -308,6 +309,8 @@ def extract_article_image(article_url):
                 print(f"🖼️ Article-page image found: {image_url}")
                 return image_url
     except requests.RequestException as exc:
+        if isinstance(exc, UnsafeURL):
+            return None
         status = getattr(getattr(exc, "response", None), "status_code", None)
         if status == 403:
             print(f"⚠️ Publisher blocked article image lookup (403): {article_url}")
@@ -317,7 +320,7 @@ def extract_article_image(article_url):
     # Reader fallback. It can also fail or be rate-limited; RSS extraction remains first.
     try:
         reader_url = "https://r.jina.ai/" + article_url
-        response = requests.get(
+        response = safe_get(
             reader_url,
             headers={
                 "X-Respond-With": "html",
@@ -387,7 +390,7 @@ def search_wikimedia_image(query):
     }
 
     try:
-        response = requests.get(
+        response = safe_get(
             WIKIMEDIA_API_URL,
             params=params,
             headers=headers,
@@ -518,7 +521,7 @@ def fetch_from_rss_sources(sources):
         print(f"📥 Reading feed: {feed_url} [{category}]")
 
         try:
-            response = requests.get(
+            response = safe_get(
                 feed_url,
                 headers=HTTP_HEADERS,
                 timeout=REQUEST_TIMEOUT,

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import urllib.request
+from public_http import safe_get
 from typing import Optional, Tuple
 import cv2
 import numpy as np
@@ -106,9 +107,9 @@ def fetch_and_validate_image(
         return False, None, "url_contains_logo_keyword"
 
     try:
-        req = urllib.request.Request(url, headers=BROWSER_HEADERS)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = resp.read()
+        resp = safe_get(url, headers=BROWSER_HEADERS, timeout=timeout)
+        resp.raise_for_status()
+        data = resp.content
 
         arr = np.asarray(bytearray(data), dtype=np.uint8)
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)

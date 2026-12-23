@@ -18,6 +18,7 @@ if str(ROOT_DIR) not in sys.path:
 
 import cv2
 import requests
+from public_http import safe_get
 import hashlib
 from collections import defaultdict
 from typing import Any, Dict, List, Optional
@@ -50,7 +51,7 @@ def _is_image_accessible(url: str, timeout: float = 4.0) -> bool:
 
     try:
         # Quick HEAD or GET request to verify HTTP 200 and image mime type
-        resp = requests.get(url, headers=BROWSER_HEADERS, timeout=timeout, stream=True)
+        resp = safe_get(url, headers=BROWSER_HEADERS, timeout=timeout, stream=True)
         if resp.status_code == 200:
             content_type = resp.headers.get("Content-Type", "")
             # Verify it is an image or binary
