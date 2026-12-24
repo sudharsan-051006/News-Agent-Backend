@@ -264,7 +264,9 @@ def investigate_incident(
 
     try:
         with DDGS(timeout=4) as ddgs:
-            for q in search_queries[:1]:
+            for q in search_queries[:2]:
+                if len(evidence_pool) >= max_search_results:
+                    break
                 print(f"   🔎 Searching: '{q}'")
                 try:
                     results = list(ddgs.text(q, max_results=max_search_results))
@@ -303,6 +305,32 @@ def investigate_incident(
                     pass
     except Exception as exc:
         print(f"ℹ️ DuckDuckGo note: {exc}")
+
+    # Google News RSS fallback if DuckDuckGo was rate-limited or returned < 2 sources
+    if len(evidence_pool) < 2 and clean_query:
+        try:
+            import feedparser
+            from urllib.parse import quote_plus
+
+            gnews_url = f"https://news.google.com/rss/search?q={quote_plus(clean_query)}&hl=en-IN&gl=IN&ceid=IN:en"
+            parsed_feed = feedparser.parse(gnews_url)
+            for entry in (parsed_feed.entries or [])[:max_search_results]:
+                href = entry.get("link") or ""
+                title = entry.get("title") or ""
+                summary = re.sub(r"<[^>]+>", " ", entry.get("summary") or "").strip()
+                src_obj = entry.get("source") or {}
+                publisher = (src_obj.get("title") if isinstance(src_obj, dict) else None) or resolve_actual_publisher("", href)
+                if href and title and not any(e["url"] == href for e in evidence_pool):
+                    evidence_pool.append({
+                        "source": publisher,
+                        "url": href,
+                        "title": title,
+                        "text": f"{title}. {summary}".strip(),
+                        "type": "google_news_rss",
+                    })
+                    print(f"      • Fallback [{publisher}]: {title[:55]}...")
+        except Exception as g_exc:
+            print(f"      ℹ️ Google News RSS fallback note: {g_exc}")
 
     # Deduplicate verified sources
     unique_sources = []

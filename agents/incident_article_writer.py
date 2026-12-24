@@ -11,6 +11,7 @@ import re
 import sys
 import json
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -56,9 +57,14 @@ def write_incident_article(
     if not evidence_text.strip():
         evidence_text = f"Incident: {topic_name}. Category: {pillar}. Velocity: {velocity}x."
 
+    current_date_str = datetime.now().strftime("%B %d, %Y")
     prompt = f"""You are the Chief Investigative Editor at Elinity News Network.
+CURRENT DATE: {current_date_str}
 Based strictly on the verified evidence below, write an in-depth, authoritative, fact-checked investigative news report.
-Do NOT hallucinate or invent any unconfirmed details. Ground every statement in the evidence.
+STRICT GROUNDING RULES:
+1. Do NOT hallucinate or invent any unconfirmed names, dates, GDP numbers, percentages, or statistics.
+2. If the evidence only mentions a title (e.g. "Pak PM") without a full name, write the title—NEVER guess a person's name from old memory.
+3. Under "official_quotes", ONLY include verbatim quotes explicitly inside quotation marks in VERIFIED EVIDENCE (otherwise return ["None confirmed"]).
 
 TOPIC: {topic_name}
 CATEGORY: {pillar}
@@ -93,49 +99,51 @@ Return a valid JSON object matching this schema exactly:
 Return ONLY the raw JSON string with no backticks, no markdown fencing, and no preamble."""
 
     article_data = None
-    try:
-        NUM_CORES = os.cpu_count() or 16
-        res = ollama.chat(
-            model=model,
-            messages=[
-                {"role": "system", "content": "You are a professional, fact-grounded investigative news editor. Output pure valid JSON."},
-                {"role": "user", "content": prompt},
-            ],
-            format="json",
-            options={"temperature": 0.3, "num_thread": NUM_CORES},
-        )
-        content = res["message"]["content"].strip()
-        match = re.search(r"\{.*\}", content, re.DOTALL)
-        if match:
-            article_data = json.loads(match.group(0))
-            print("✅ Article synthesized cleanly via local LLM.")
-    except Exception as exc:
-        print(f"⚠️ Local LLM article synthesis error ({exc}); trying Groq fallback...")
+    # Skip LLM synthesis if no corroborated evidence was retrieved (prevents guessing names/stats from bare headline)
+    if len(evidence_items) > 0 and len(evidence_text.strip()) >= 160:
+        try:
+            NUM_CORES = os.cpu_count() or 16
+            res = ollama.chat(
+                model=model,
+                messages=[
+                    {"role": "system", "content": "You are a professional, fact-grounded investigative news editor. Output pure valid JSON."},
+                    {"role": "user", "content": prompt},
+                ],
+                format="json",
+                options={"temperature": 0.1, "num_thread": NUM_CORES},
+            )
+            content = res["message"]["content"].strip()
+            match = re.search(r"\{.*\}", content, re.DOTALL)
+            if match:
+                article_data = json.loads(match.group(0))
+                print("✅ Article synthesized cleanly via local LLM.")
+        except Exception as exc:
+            print(f"⚠️ Local LLM article synthesis error ({exc}); trying Groq fallback...")
 
-    # Fallback to Groq if local LLM failed
-    if not article_data:
-        groq_key = os.getenv("GROQ_API_KEY", "").strip()
-        groq_model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
-        if groq_key:
-            try:
-                from groq import Groq
-                client = Groq(api_key=groq_key, timeout=30)
-                resp = client.chat.completions.create(
-                    model=groq_model,
-                    messages=[
-                        {"role": "system", "content": "You are a professional, fact-grounded investigative news editor. Output pure valid JSON."},
-                        {"role": "user", "content": prompt},
-                    ],
-                    temperature=0.3,
-                    response_format={"type": "json_object"},
-                )
-                raw = (resp.choices[0].message.content or "").strip()
-                match = re.search(r"\{.*\}", raw, re.DOTALL)
-                if match:
-                    article_data = json.loads(match.group(0))
-                    print(f"✅ Article synthesized via Groq fallback ({groq_model}).")
-            except Exception as g_exc:
-                print(f"⚠️ Groq fallback failed ({g_exc}).")
+        # Fallback to Groq if local LLM failed
+        if not article_data:
+            groq_key = os.getenv("GROQ_API_KEY", "").strip()
+            groq_model = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip() or "openai/gpt-oss-20b"
+            if groq_key:
+                try:
+                    from groq import Groq
+                    client = Groq(api_key=groq_key, timeout=30)
+                    resp = client.chat.completions.create(
+                        model=groq_model,
+                        messages=[
+                            {"role": "system", "content": "You are a professional, fact-grounded investigative news editor. Output pure valid JSON."},
+                            {"role": "user", "content": prompt},
+                        ],
+                        temperature=0.1,
+                        response_format={"type": "json_object"},
+                    )
+                    raw = (resp.choices[0].message.content or "").strip()
+                    match = re.search(r"\{.*\}", raw, re.DOTALL)
+                    if match:
+                        article_data = json.loads(match.group(0))
+                        print(f"✅ Article synthesized via Groq fallback ({groq_model}).")
+                except Exception as g_exc:
+                    print(f"⚠️ Groq fallback failed ({g_exc}).")
 
     if not article_data:
         print("⚠️ Assembling clean structured fallback article...")
