@@ -602,16 +602,22 @@ def render_3page_newspaper_pdf(edition: Dict[str, Any], out_pdf_path: Path, date
                     story_flow.append(Spacer(1, 6))
                 except Exception:
                     pass
-            story_flow.append(Paragraph(escape(hero.get("summary") or ""), st_body))
+            hero_summary = str(hero.get("summary") or "").strip()
+            if len(hero_summary) > 650:
+                hero_summary = hero_summary[:647].rsplit(" ", 1)[0] + "..."
+            story_flow.append(Paragraph(escape(hero_summary), st_body))
             story_flow.append(HRFlowable(width="100%", thickness=0.6, color=MUTED, spaceAfter=8))
 
-        # 2-column stories layout
+        # 2-column stories layout (capped per cell so a single Table row never exceeds page frame height)
         col_stories = page.get("stories") or []
         col_cells = []
         for s in col_stories:
+            col_summary = str(s.get("summary") or "").strip()
+            if len(col_summary) > 420:
+                col_summary = col_summary[:417].rsplit(" ", 1)[0] + "..."
             cell = [
                 Paragraph(escape(s.get("title") or ""), st_h2),
-                Paragraph(escape(s.get("summary") or ""), st_body),
+                Paragraph(escape(col_summary), st_body),
             ]
             col_cells.append(cell)
 
@@ -619,7 +625,7 @@ def render_3page_newspaper_pdf(edition: Dict[str, Any], out_pdf_path: Path, date
             pair = col_cells[i : i + 2]
             if len(pair) == 1:
                 pair.append([Paragraph("", st_body)])
-            tbl = Table([pair], colWidths=[doc.width / 2 - 4, doc.width / 2 - 4])
+            tbl = Table([pair], colWidths=[doc.width / 2 - 6, doc.width / 2 - 6])
             tbl.setStyle(
                 TableStyle([
                     ("VALIGN", (0, 0), (-1, -1), "TOP"),
