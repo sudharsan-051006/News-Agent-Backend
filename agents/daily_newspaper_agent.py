@@ -404,7 +404,10 @@ def _critique_and_repair_plan(
         for kw in (interest_summary.get("interests") or [])[:4]
         if len(kw) >= 4
     )
-    if not raw_note or len(raw_note) < 25 or leaked_kw or "(" in raw_note:
+    invented_occasion = bool(
+        re.search(r"\b(birthday|anniversary|holiday|christmas|new year|congratulations)\b", raw_note, re.I)
+    )
+    if not raw_note or len(raw_note) < 25 or leaked_kw or "(" in raw_note or invented_occasion:
         editor_note = (
             f"Good morning, {user_name}. Today's 3-page edition was curated around your interests and reading preferences."
         )
@@ -450,7 +453,7 @@ def compose_3page_edition(
         f"Rules:\n"
         f"1. Place verified-photo stories ({photo_indices}) in page1.lead_idx, page2.feature_idx, page3.spotlight_idx.\n"
         f"2. Never repeat any idx across any page.\n"
-        f"3. Write a warm 2-sentence editor_note about today's edition WITHOUT listing raw keywords or category names.\n"
+        f"3. Write a concise 2-sentence editorial intro summarizing today's top stories (NO birthdays, holidays, personal occasions, raw keywords, or category names).\n"
         f"Stories: {json.dumps(candidates_brief, ensure_ascii=False)}\n"
         f'Return JSON: {{"edition_title":"...","editor_note":"...","page1":{{"lead_idx":0,"brief_idxs":[1,2,3]}},"page2":{{"feature_idx":4,"story_idxs":[5,6,7]}},"page3":{{"spotlight_idx":8,"quick_byte_idxs":[9,10,11]}}}}'
     )
