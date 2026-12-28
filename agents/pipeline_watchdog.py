@@ -7,7 +7,9 @@ workflows via the GitHub REST API.
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 import smtplib
 import ssl
 from datetime import datetime, timedelta, timezone
@@ -80,9 +82,22 @@ def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
         return None
 
 
-def _dispatch_github_workflow(workflow_file: str, branch: str = "main") -> bool:
+def _gh_headers(require_auth: bool = True) -> Optional[Dict[str, str]]:
     token = (os.getenv("GH_PAT") or os.getenv("GITHUB_TOKEN") or "").strip()
-    if not token:
+    if require_auth and not token:
+        return None
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _dispatch_github_workflow(workflow_file: str, branch: str = "main") -> bool:
+    headers = _gh_headers(require_auth=True)
+    if not headers:
         print(f"⚠️ [Watchdog] No GH_PAT/GITHUB_TOKEN set; cannot auto-retrigger {workflow_file}.")
         return False
 
@@ -90,11 +105,7 @@ def _dispatch_github_workflow(workflow_file: str, branch: str = "main") -> bool:
     try:
         res = requests.post(
             url,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
+            headers=headers,
             json={"ref": branch or "main"},
             timeout=15,
         )
@@ -108,8 +119,210 @@ def _dispatch_github_workflow(workflow_file: str, branch: str = "main") -> bool:
         return False
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[mK]")
+_TS_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z\s?")
+
+
+def _extract_log_excerpt(raw_log: str, max_chars: int = 10000) -> str:
+    """Clean timestamps/ANSI codes and focus on the failing tail & traceback lines."""
+    lines = [_TS_PREFIX_RE.sub("", _ANSI_RE.sub("", ln)) for ln in raw_log.splitlines()]
+    # Find error/traceback markers to preserve context, plus always include the tail
+    error_indices = [
+        i for i, ln in enumerate(lines)
+        if any(k in ln for k in ("Traceback (most recent call last)", "##[error]", "Error:", "Exception:", "FAILED", "exit code"))
+    ]
+    if error_indices:
+        first_err = max(0, error_indices[0] - 10)
+        focused = lines[first_err:]
+    else:
+        focused = lines[-180:]
+
+    text = "\n".join(focused[-220:])
+    if len(text) > max_chars:
+        text = "...[truncated]...\n" + text[-max_chars:]
+    return text.strip()
+
+
+_RUN_URL_RE = re.compile(r"/actions/runs/(\d+)(?:/job/(\d+))?")
+
+
+def _parse_run_url(url: str) -> tuple[str, str]:
+    """Extract (run_id, job_id) from a GitHub Actions run/job URL."""
+    m = _RUN_URL_RE.search(url or "")
+    return (m.group(1), m.group(2) or "") if m else ("", "")
+
+
+def _fetch_failed_workflow_logs(workflow_file: Optional[str], run_id: Optional[str] = None) -> Dict[str, Any]:
+    """Fetch failed step name, run URL, and log excerpt from GitHub Actions."""
+    headers = _gh_headers(require_auth=False)
+    if not headers:
+        return {}
+
+    try:
+        run_url = (os.getenv("TRIGGERED_RUN_URL") or "").strip()
+        url_run_id, url_job_id = _parse_run_url(run_url)
+        resolved_run_id = (run_id or url_run_id or "").strip()
+
+        if not resolved_run_id and workflow_file:
+            runs_url = f"https://api.github.com/repos/{DEFAULT_REPO}/actions/workflows/{workflow_file}/runs"
+            r = requests.get(runs_url, headers=headers, params={"status": "completed", "per_page": 5}, timeout=15)
+            if r.status_code == 200:
+                for run in r.json().get("workflow_runs", []):
+                    if run.get("conclusion") in ("failure", "timed_out", "action_required"):
+                        resolved_run_id = str(run["id"])
+                        run_url = run.get("html_url") or run_url
+                        break
+
+        if not resolved_run_id:
+            return {}
+
+        workflow_name = ""
+        resolved_wf_file = ""
+        run_resp = requests.get(
+            f"https://api.github.com/repos/{DEFAULT_REPO}/actions/runs/{resolved_run_id}",
+            headers=headers,
+            timeout=15,
+        )
+        if run_resp.status_code == 200:
+            run_data = run_resp.json()
+            workflow_name = run_data.get("name") or ""
+            resolved_wf_file = os.path.basename(run_data.get("path") or "")
+            run_url = run_data.get("html_url") or run_url
+
+        jobs_url = f"https://api.github.com/repos/{DEFAULT_REPO}/actions/runs/{resolved_run_id}/jobs"
+        jr = requests.get(jobs_url, headers=headers, timeout=15)
+        if jr.status_code != 200:
+            return {
+                "run_id": resolved_run_id,
+                "run_url": run_url,
+                "workflow_name": workflow_name,
+                "workflow_file": resolved_wf_file,
+            }
+
+        jobs = jr.json().get("jobs", [])
+        failed_job = None
+        failed_step = None
+        if url_job_id:
+            failed_job = next((j for j in jobs if str(j.get("id")) == url_job_id), None)
+        if not failed_job:
+            failed_job = next(
+                (j for j in jobs if j.get("conclusion") in ("failure", "timed_out", "action_required")),
+                None,
+            )
+
+        if failed_job:
+            for st in failed_job.get("steps", []):
+                if st.get("conclusion") in ("failure", "timed_out"):
+                    failed_step = st.get("name")
+                    break
+
+        if not failed_job:
+            return {
+                "run_id": resolved_run_id,
+                "run_url": run_url,
+                "workflow_name": workflow_name,
+                "workflow_file": resolved_wf_file,
+            }
+
+        log_url = f"https://api.github.com/repos/{DEFAULT_REPO}/actions/jobs/{failed_job['id']}/logs"
+        lr = requests.get(log_url, headers=headers, allow_redirects=True, timeout=25)
+        excerpt = _extract_log_excerpt(lr.text) if lr.status_code == 200 and lr.text else ""
+
+        return {
+            "run_id": resolved_run_id,
+            "run_url": run_url or failed_job.get("html_url") or "",
+            "workflow_name": workflow_name,
+            "workflow_file": resolved_wf_file,
+            "job_name": failed_job.get("name") or "",
+            "failed_step": failed_step or "Unknown step",
+            "log_excerpt": excerpt,
+        }
+    except Exception as exc:
+        print(f"⚠️ [Watchdog] Could not fetch GitHub logs for {workflow_file or run_id}: {exc}")
+        return {}
+
+
+def _summarize_failure_with_groq(
+    pipeline_name: str,
+    workflow_file: str,
+    fallback_error: str,
+    log_info: Dict[str, Any],
+) -> Dict[str, str]:
+    """Use Groq LLM to produce a systematic, structured summary of the failure logs."""
+    failed_step = log_info.get("failed_step") or "Unknown"
+    log_excerpt = log_info.get("log_excerpt") or fallback_error or "No log details available."
+
+    default_summary = {
+        "failed_step": failed_step,
+        "root_cause": fallback_error or "Pipeline run exited with failure.",
+        "key_error": (log_excerpt.splitlines()[-1] if log_excerpt else fallback_error)[:300],
+        "impact": f"{pipeline_name} did not complete its scheduled run.",
+        "recommended_fix": "Inspect the GitHub Actions run logs linked below.",
+    }
+
+    api_key = (os.getenv("GROQ_API_KEY") or "").strip()
+    if not api_key:
+        print("⚠️ [Watchdog] GROQ_API_KEY not set; using raw failure summary.")
+        return default_summary
+
+    configured_model = (os.getenv("GROQ_MODEL") or "").strip()
+    models = [configured_model] if configured_model else []
+    for m in ("openai/gpt-oss-120b", "llama-3.1-8b-instant", "llama-3.3-70b-versatile"):
+        if m not in models:
+            models.append(m)
+
+    prompt = (
+        f"You are an SRE / DevOps assistant analyzing a failed GitHub Actions pipeline.\n"
+        f"Pipeline: {pipeline_name} ({workflow_file})\n"
+        f"Failed Step: {failed_step}\n"
+        f"Recorded Error: {fallback_error}\n\n"
+        f"Log Excerpt:\n```\n{log_excerpt}\n```\n\n"
+        f"Return ONLY valid JSON with these exact 5 string keys:\n"
+        f'{{"failed_step": "...", "root_cause": "...", "key_error": "...", "impact": "...", "recommended_fix": "..."}}\n'
+        f"Keep each value concise, accurate, and directly grounded in the log excerpt."
+    )
+
+    for model in models:
+        try:
+            res = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model,
+                    "temperature": 0.1,
+                    "max_tokens": 600,
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        {"role": "system", "content": "Output only valid JSON summarizing the pipeline failure systematically."},
+                        {"role": "user", "content": prompt},
+                    ],
+                },
+                timeout=25,
+            )
+            if res.status_code != 200:
+                print(f"⚠️ [Watchdog] Groq ({model}) HTTP {res.status_code}: {res.text[:160]}")
+                continue
+
+            content = res.json()["choices"][0]["message"]["content"].strip()
+            parsed = json.loads(content)
+            return {
+                "failed_step": str(parsed.get("failed_step") or failed_step),
+                "root_cause": str(parsed.get("root_cause") or default_summary["root_cause"]),
+                "key_error": str(parsed.get("key_error") or default_summary["key_error"]),
+                "impact": str(parsed.get("impact") or default_summary["impact"]),
+                "recommended_fix": str(parsed.get("recommended_fix") or default_summary["recommended_fix"]),
+            }
+        except Exception as exc:
+            print(f"⚠️ [Watchdog] Groq ({model}) parse/request failed: {exc}")
+
+    return default_summary
+
+
 def _send_failure_summary_email(failures: List[Dict[str, Any]]) -> bool:
-    """Summarize failed pipeline logs and email the admin once per failure."""
+    """Summarize failed pipeline logs systematically and email the admin once per failure."""
     if not failures:
         return False
     sender = (os.getenv("EMAIL_USER") or "").strip()
@@ -122,24 +335,40 @@ def _send_failure_summary_email(failures: List[Dict[str, Any]]) -> bool:
         print("⚠️ [Watchdog] Missing EMAIL_USER/EMAIL_PASSWORD; cannot send failure summary email.")
         return False
 
-    items_html = "".join(
-        f"<li style='margin-bottom:10px;'>"
-        f"<strong style='color:#ef4444;'>{escape(f['pipeline_name'])}</strong> "
-        f"(<code style='color:#d4d4d8;'>{escape(f['workflow_file'])}</code>) &bull; "
-        f"<span style='color:#a1a1aa;'>{escape(f.get('time_ist') or '')}</span><br/>"
-        f"<span style='color:#e4e4e7;font-size:13px;'>{escape(f.get('summary') or 'Unknown failure')}</span>"
-        f"</li>"
-        for f in failures
-    )
+    cards = []
+    for f in failures:
+        s = f.get("structured") or {}
+        run_link = (
+            f"<a href='{escape(f['run_url'])}' style='color:#f87171;text-decoration:none;font-weight:600;'>View GitHub Run &rarr;</a>"
+            if f.get("run_url")
+            else ""
+        )
+        cards.append(
+            f"<div style='background:#18181b;border:1px solid #27272a;border-left:4px solid #ef4444;border-radius:8px;padding:14px 16px;margin-bottom:14px;'>"
+            f"  <div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;'>"
+            f"    <strong style='color:#ef4444;font-size:15px;'>{escape(f['pipeline_name'])}</strong>"
+            f"    <span style='color:#a1a1aa;font-size:12px;'>{escape(f.get('time_ist') or '')}</span>"
+            f"  </div>"
+            f"  <div style='color:#a1a1aa;font-size:12px;margin-bottom:10px;'><code>{escape(f['workflow_file'])}</code> &nbsp; {run_link}</div>"
+            f"  <table style='width:100%;border-collapse:collapse;font-size:13px;color:#e4e4e7;'>"
+            f"    <tr><td style='padding:4px 8px 4px 0;color:#a1a1aa;width:130px;vertical-align:top;'><strong>Failed Step</strong></td><td style='padding:4px 0;'>{escape(s.get('failed_step') or 'Unknown')}</td></tr>"
+            f"    <tr><td style='padding:4px 8px 4px 0;color:#a1a1aa;vertical-align:top;'><strong>Root Cause</strong></td><td style='padding:4px 0;'>{escape(s.get('root_cause') or f.get('summary') or 'Unknown failure')}</td></tr>"
+            f"    <tr><td style='padding:4px 8px 4px 0;color:#a1a1aa;vertical-align:top;'><strong>Key Error</strong></td><td style='padding:4px 0;'><code style='background:#09090b;padding:2px 6px;border-radius:4px;color:#fca5a5;display:inline-block;'>{escape(s.get('key_error') or '')}</code></td></tr>"
+            f"    <tr><td style='padding:4px 8px 4px 0;color:#a1a1aa;vertical-align:top;'><strong>Impact</strong></td><td style='padding:4px 0;'>{escape(s.get('impact') or '')}</td></tr>"
+            f"    <tr><td style='padding:4px 8px 4px 0;color:#a1a1aa;vertical-align:top;'><strong>Recommended Fix</strong></td><td style='padding:4px 0;color:#86efac;'>{escape(s.get('recommended_fix') or '')}</td></tr>"
+            f"  </table>"
+            f"</div>"
+        )
+    items_html = "".join(cards)
 
     html = f"""
-    <div style="font-family:Arial,sans-serif;max-width:640px;margin:0 auto;background:#09090b;color:#ffffff;padding:24px;border:1px solid #27272a;border-radius:12px;">
+    <div style="font-family:Arial,sans-serif;max-width:680px;margin:0 auto;background:#09090b;color:#ffffff;padding:24px;border:1px solid #27272a;border-radius:12px;">
       <div style="border-bottom:2px solid #dc2626;padding-bottom:10px;margin-bottom:16px;">
-        <span style="background:#dc2626;color:#ffffff;font-size:11px;font-weight:700;padding:3px 8px;border-radius:4px;">ELINITY WATCHDOG ALERT</span>
-        <h2 style="margin:8px 0 0;font-size:20px;color:#ffffff;">Pipeline Failure Summary ({len(failures)})</h2>
+        <span style="background:#dc2626;color:#ffffff;font-size:11px;font-weight:700;padding:3px 8px;border-radius:4px;">ELINITY WATCHDOG AI ALERT</span>
+        <h2 style="margin:8px 0 0;font-size:20px;color:#ffffff;">Systematic Pipeline Failure Report ({len(failures)})</h2>
       </div>
-      <ul style="padding-left:18px;margin:0 0 18px;">{items_html}</ul>
-      <p style="margin:0;color:#a1a1aa;font-size:12px;">Watchdog will auto-retrigger overdue pipelines one at a time.</p>
+      {items_html}
+      <p style="margin:0;color:#a1a1aa;font-size:12px;">Summarized automatically by Watchdog + Groq LLM. Overdue pipelines are auto-retriggered one at a time.</p>
     </div>
     """
 
@@ -230,6 +459,7 @@ def check_and_heal_pipelines(dry_run: bool = False) -> List[Dict[str, Any]]:
                     "workflow_file": workflow_file,
                     "time_ist": last_fin.astimezone(IST_TZ).strftime("%Y-%m-%d %I:%M %p IST") if last_fin else "N/A",
                     "summary": row.get("last_error") or "Run exited with failure.",
+                    "from_db": True,
                 }
             )
 
@@ -300,11 +530,57 @@ def check_and_heal_pipelines(dry_run: bool = False) -> List[Dict[str, Any]]:
             }
         )
 
+    triggered_run_url = (os.getenv("TRIGGERED_RUN_URL") or "").strip()
+    url_run_id, _ = _parse_run_url(triggered_run_url)
+    triggered_run_id = (os.getenv("TRIGGERED_RUN_ID") or url_run_id or "").strip()
+    triggered_wf_name = (os.getenv("TRIGGERED_WORKFLOW_NAME") or "").strip()
+    if triggered_run_id and not any(
+        triggered_wf_name and triggered_wf_name.lower() in f["pipeline_name"].lower()
+        for f in unalerted_failures
+    ):
+        unalerted_failures.append(
+            {
+                "pipeline_name": triggered_wf_name or f"Workflow Run #{triggered_run_id}",
+                "workflow_file": f"run:{triggered_run_id}",
+                "time_ist": now_ist.strftime("%Y-%m-%d %I:%M %p IST"),
+                "summary": "GitHub Actions workflow failed before reporting completion to Supabase.",
+                "run_id": triggered_run_id,
+                "from_db": False,
+            }
+        )
+
+    for f in unalerted_failures:
+        log_info = _fetch_failed_workflow_logs(
+            None if str(f["workflow_file"]).startswith("run:") else f["workflow_file"],
+            run_id=f.get("run_id") or (triggered_run_id if triggered_wf_name and triggered_wf_name.lower() in f["pipeline_name"].lower() else None),
+        )
+        if log_info.get("workflow_name") and str(f["pipeline_name"]).startswith("Workflow Run #"):
+            f["pipeline_name"] = log_info["workflow_name"]
+        if log_info.get("workflow_file") and str(f["workflow_file"]).startswith("run:"):
+            f["workflow_file"] = log_info["workflow_file"]
+        structured = _summarize_failure_with_groq(
+            f["pipeline_name"],
+            f["workflow_file"],
+            f["summary"],
+            log_info,
+        )
+        f["run_url"] = log_info.get("run_url") or (os.getenv("TRIGGERED_RUN_URL") or "").strip()
+        f["structured"] = structured
+        print(
+            f"🤖 [Watchdog AI Summary] {f['pipeline_name']}:\n"
+            f"   - Failed Step: {structured['failed_step']}\n"
+            f"   - Root Cause:  {structured['root_cause']}\n"
+            f"   - Key Error:   {structured['key_error']}\n"
+            f"   - Impact:      {structured['impact']}\n"
+            f"   - Fix:         {structured['recommended_fix']}"
+        )
+
     if unalerted_failures and not dry_run:
         if _send_failure_summary_email(unalerted_failures):
             for f in unalerted_failures:
-                supabase.table("pipeline_schedules").update(
-                    {"last_alerted_at": now.isoformat(), "updated_at": now.isoformat()}
-                ).eq("pipeline_name", f["pipeline_name"]).execute()
+                if f.get("from_db"):
+                    supabase.table("pipeline_schedules").update(
+                        {"last_alerted_at": now.isoformat(), "updated_at": now.isoformat()}
+                    ).eq("pipeline_name", f["pipeline_name"]).execute()
 
     return report
