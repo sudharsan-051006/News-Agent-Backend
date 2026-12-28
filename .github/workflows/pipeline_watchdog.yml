@@ -10,16 +10,6 @@ on:
         description: 'Optional: paste a failed GitHub Actions run/job URL to summarize & email'
         required: false
         default: ''
-  workflow_run:
-    workflows:
-      - "Run AI News Pipeline"
-      - "Daily Personalized 3-Page Newspaper"
-      - "Daily 7:00 AM Trend Radar Briefing"
-      - "Generate AI News Broadcast Videos"
-      - "Generate Hourly AI News Shorts Video"
-      - "4-Hour Trend Momentum Sampling"
-    types:
-      - completed
 
 concurrency:
   group: pipeline-watchdog
@@ -27,7 +17,6 @@ concurrency:
 
 jobs:
   watchdog:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'timed_out'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -62,7 +51,5 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_PAT: ${{ secrets.GH_PAT }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          TRIGGERED_RUN_ID: ${{ github.event.workflow_run.id }}
-          TRIGGERED_WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
-          TRIGGERED_RUN_URL: ${{ github.event.workflow_run.html_url || inputs.failed_run_url }}
+          TRIGGERED_RUN_URL: ${{ inputs.failed_run_url }}
         run: python run_pipeline_watchdog.py
