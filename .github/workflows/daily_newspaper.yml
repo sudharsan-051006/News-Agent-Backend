@@ -2,8 +2,8 @@ name: Daily Personalized 3-Page Newspaper
 
 on:
   schedule:
-    # Once daily at 07:30 AM IST (02:00 AM UTC)
-    - cron: '0 2 * * *'
+    # Once daily at 07:17 AM IST (01:47 AM UTC) - off :00/:30 to avoid GitHub cron queue delays
+    - cron: '47 1 * * *'
   workflow_dispatch:
     inputs:
       test_email:

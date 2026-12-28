@@ -587,7 +587,13 @@ def check_and_heal_pipelines(dry_run: bool = False) -> List[Dict[str, Any]]:
             is_overdue = age_min > max_allowed_min
 
         quota_missed = in_pre_11pm_window and today_done < daily_quota
-        needs_run = is_overdue or quota_missed
+        morning_newspaper_missed = (
+            name == "daily_newspaper"
+            and (now_ist.hour > 7 or (now_ist.hour == 7 and now_ist.minute >= 35))
+            and today_done < daily_quota
+            and (last_fin is None or last_fin < start_of_day_ist_utc)
+        )
+        needs_run = is_overdue or quota_missed or morning_newspaper_missed
 
         # Avoid retriggering if already running recently or retriggered within cooldown
         currently_running = (
@@ -602,7 +608,12 @@ def check_and_heal_pipelines(dry_run: bool = False) -> List[Dict[str, Any]]:
 
         action = "ok"
         if needs_run and not currently_running:
-            reason = "daily_quota_catchup" if quota_missed and not is_overdue else "overdue"
+            if is_overdue:
+                reason = "overdue"
+            elif morning_newspaper_missed:
+                reason = "morning_newspaper_catchup"
+            else:
+                reason = "daily_quota_catchup"
             action = reason
             print(
                 f"⏰ [Watchdog] {reason.upper()}: {name} ({workflow_file}) — "
