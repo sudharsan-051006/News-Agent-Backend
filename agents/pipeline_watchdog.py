@@ -7,6 +7,7 @@ workflows via the GitHub REST API.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -321,9 +322,85 @@ def _summarize_failure_with_groq(
     return default_summary
 
 
-def _send_failure_summary_email(failures: List[Dict[str, Any]]) -> bool:
-    """Summarize failed pipeline logs systematically and email the admin once per failure."""
-    if not failures:
+_VOLATILE_RE = re.compile(
+    r"(0x[0-9a-fA-F]+|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[^\s]*|\b\d+\b)"
+)
+
+
+def _compute_error_fingerprint(pipeline_name: str, failed_step: str, key_error: str) -> str:
+    """Compute a stable 12-char fingerprint for an error, ignoring volatile numbers/timestamps."""
+    norm_err = _VOLATILE_RE.sub("#", (key_error or "").lower().strip())
+    norm_err = re.sub(r"\s+", " ", norm_err)[:240]
+    raw = f"{pipeline_name.lower().strip()}|{(failed_step or '').lower().strip()}|{norm_err}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def _load_open_error_fingerprints() -> Dict[str, Dict[str, Any]]:
+    """Return latest unresolved error fingerprint per pipeline from pipeline_run_logs."""
+    open_fps: Dict[str, Dict[str, Any]] = {}
+    seen: set[str] = set()
+    try:
+        res = (
+            supabase.table("pipeline_run_logs")
+            .select("pipeline_name, status, details, created_at")
+            .in_("status", ["error_fingerprint", "error_resolved"])
+            .order("created_at", desc=True)
+            .limit(100)
+            .execute()
+        )
+        for row in res.data or []:
+            pname = row.get("pipeline_name")
+            if not pname or pname in seen:
+                continue
+            seen.add(pname)
+            if row.get("status") == "error_fingerprint":
+                try:
+                    open_fps[pname] = json.loads(row.get("details") or "{}")
+                except Exception:
+                    open_fps[pname] = {"fingerprint": "unknown", "streak": 1}
+    except Exception as exc:
+        print(f"⚠️ [Watchdog] Could not load error fingerprints: {exc}")
+    return open_fps
+
+
+def _record_error_fingerprint(pipeline_name: str, payload: Dict[str, Any]) -> None:
+    try:
+        supabase.table("pipeline_run_logs").insert(
+            {
+                "pipeline_name": pipeline_name,
+                "status": "error_fingerprint",
+                "details": json.dumps(payload)[:500],
+            }
+        ).execute()
+    except Exception as exc:
+        print(f"⚠️ [Watchdog] Could not record error fingerprint for {pipeline_name}: {exc}")
+
+
+def _record_error_resolved(pipeline_name: str, prev_fp: Dict[str, Any]) -> None:
+    try:
+        supabase.table("pipeline_run_logs").insert(
+            {
+                "pipeline_name": pipeline_name,
+                "status": "error_resolved",
+                "details": json.dumps(
+                    {
+                        "fingerprint": prev_fp.get("fingerprint"),
+                        "failed_step": prev_fp.get("failed_step"),
+                    }
+                )[:500],
+            }
+        ).execute()
+    except Exception as exc:
+        print(f"⚠️ [Watchdog] Could not record error resolution for {pipeline_name}: {exc}")
+
+
+def _send_failure_summary_email(
+    failures: List[Dict[str, Any]],
+    resolved: Optional[List[Dict[str, Any]]] = None,
+) -> bool:
+    """Summarize failed/resolved pipelines systematically and email the admin."""
+    resolved = resolved or []
+    if not failures and not resolved:
         return False
     sender = (os.getenv("EMAIL_USER") or "").strip()
     password = (os.getenv("EMAIL_PASSWORD") or "").strip()
@@ -338,18 +415,23 @@ def _send_failure_summary_email(failures: List[Dict[str, Any]]) -> bool:
     cards = []
     for f in failures:
         s = f.get("structured") or {}
+        is_recurring = f.get("error_status") == "recurring"
+        badge_bg = "#d97706" if is_recurring else "#dc2626"
+        badge_txt = f"RECURRING (#{f.get('streak', 2)})" if is_recurring else "NEW ERROR"
+        fp_tag = f"<code style='background:#27272a;color:#d4d4d8;padding:1px 5px;border-radius:3px;font-size:11px;'>fp:{escape(f.get('fingerprint') or '')}</code>" if f.get("fingerprint") else ""
         run_link = (
             f"<a href='{escape(f['run_url'])}' style='color:#f87171;text-decoration:none;font-weight:600;'>View GitHub Run &rarr;</a>"
             if f.get("run_url")
             else ""
         )
         cards.append(
-            f"<div style='background:#18181b;border:1px solid #27272a;border-left:4px solid #ef4444;border-radius:8px;padding:14px 16px;margin-bottom:14px;'>"
+            f"<div style='background:#18181b;border:1px solid #27272a;border-left:4px solid {badge_bg};border-radius:8px;padding:14px 16px;margin-bottom:14px;'>"
             f"  <div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;'>"
-            f"    <strong style='color:#ef4444;font-size:15px;'>{escape(f['pipeline_name'])}</strong>"
+            f"    <div><strong style='color:#ef4444;font-size:15px;'>{escape(f['pipeline_name'])}</strong> "
+            f"    <span style='background:{badge_bg};color:#fff;font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;margin-left:6px;'>{badge_txt}</span></div>"
             f"    <span style='color:#a1a1aa;font-size:12px;'>{escape(f.get('time_ist') or '')}</span>"
             f"  </div>"
-            f"  <div style='color:#a1a1aa;font-size:12px;margin-bottom:10px;'><code>{escape(f['workflow_file'])}</code> &nbsp; {run_link}</div>"
+            f"  <div style='color:#a1a1aa;font-size:12px;margin-bottom:10px;'><code>{escape(f['workflow_file'])}</code> &nbsp; {fp_tag} &nbsp; {run_link}</div>"
             f"  <table style='width:100%;border-collapse:collapse;font-size:13px;color:#e4e4e7;'>"
             f"    <tr><td style='padding:4px 8px 4px 0;color:#a1a1aa;width:130px;vertical-align:top;'><strong>Failed Step</strong></td><td style='padding:4px 0;'>{escape(s.get('failed_step') or 'Unknown')}</td></tr>"
             f"    <tr><td style='padding:4px 8px 4px 0;color:#a1a1aa;vertical-align:top;'><strong>Root Cause</strong></td><td style='padding:4px 0;'>{escape(s.get('root_cause') or f.get('summary') or 'Unknown failure')}</td></tr>"
@@ -359,21 +441,40 @@ def _send_failure_summary_email(failures: List[Dict[str, Any]]) -> bool:
             f"  </table>"
             f"</div>"
         )
+
+    for r in resolved:
+        cards.append(
+            f"<div style='background:#18181b;border:1px solid #27272a;border-left:4px solid #22c55e;border-radius:8px;padding:12px 16px;margin-bottom:14px;'>"
+            f"  <strong style='color:#22c55e;font-size:15px;'>{escape(r['pipeline_name'])}</strong> "
+            f"  <span style='background:#16a34a;color:#fff;font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;margin-left:6px;'>FIXED / RECOVERED</span><br/>"
+            f"  <span style='color:#d4d4d8;font-size:13px;'>Previous error (<code>fp:{escape(r.get('fingerprint') or '')}</code> on step <em>{escape(r.get('failed_step') or 'Unknown')}</em>) succeeded in the latest run.</span>"
+            f"</div>"
+        )
+
     items_html = "".join(cards)
+    if failures and resolved:
+        title = f"Pipeline Report ({len(failures)} Failed, {len(resolved)} Fixed)"
+        subject = f"[Elinity Watchdog] {len(failures)} Failed, {len(resolved)} Fixed"
+    elif failures:
+        title = f"Systematic Pipeline Failure Report ({len(failures)})"
+        subject = f"[Elinity Watchdog] {len(failures)} Pipeline Failure(s) Detected"
+    else:
+        title = f"Pipeline Recovery Report ({len(resolved)} Fixed)"
+        subject = f"[Elinity Watchdog] {len(resolved)} Pipeline(s) Recovered"
 
     html = f"""
     <div style="font-family:Arial,sans-serif;max-width:680px;margin:0 auto;background:#09090b;color:#ffffff;padding:24px;border:1px solid #27272a;border-radius:12px;">
       <div style="border-bottom:2px solid #dc2626;padding-bottom:10px;margin-bottom:16px;">
         <span style="background:#dc2626;color:#ffffff;font-size:11px;font-weight:700;padding:3px 8px;border-radius:4px;">ELINITY WATCHDOG AI ALERT</span>
-        <h2 style="margin:8px 0 0;font-size:20px;color:#ffffff;">Systematic Pipeline Failure Report ({len(failures)})</h2>
+        <h2 style="margin:8px 0 0;font-size:20px;color:#ffffff;">{escape(title)}</h2>
       </div>
       {items_html}
-      <p style="margin:0;color:#a1a1aa;font-size:12px;">Summarized automatically by Watchdog + Groq LLM. Overdue pipelines are auto-retriggered one at a time.</p>
+      <p style="margin:0;color:#a1a1aa;font-size:12px;">Summarized automatically by Watchdog + Groq LLM. Error fingerprints track whether issues are new, recurring, or fixed.</p>
     </div>
     """
 
     msg = MIMEMultipart("alternative")
-    msg["Subject"] = f"[Elinity Watchdog] {len(failures)} Pipeline Failure(s) Detected"
+    msg["Subject"] = subject
     msg["From"] = sender
     msg["To"] = recipient
     msg.attach(MIMEText(html, "html"))
@@ -434,6 +535,8 @@ def check_and_heal_pipelines(dry_run: bool = False) -> List[Dict[str, Any]]:
     )
     retriggered_one = False
     unalerted_failures: List[Dict[str, Any]] = []
+    resolved_pipelines: List[Dict[str, Any]] = []
+    open_fps = _load_open_error_fingerprints()
 
     for row in rows:
         name = row["pipeline_name"]
@@ -449,6 +552,19 @@ def check_and_heal_pipelines(dry_run: bool = False) -> List[Dict[str, Any]]:
         last_start = _parse_iso(row.get("last_started_at"))
         last_retrig = _parse_iso(row.get("auto_retriggered_at"))
         last_alerted = _parse_iso(row.get("last_alerted_at"))
+
+        if row.get("last_status") == "success" and name in open_fps:
+            prev_fp = open_fps[name]
+            resolved_pipelines.append(
+                {
+                    "pipeline_name": name,
+                    "fingerprint": prev_fp.get("fingerprint") or "",
+                    "failed_step": prev_fp.get("failed_step") or "Unknown",
+                }
+            )
+            print(f"🎉 [Watchdog] RESOLVED: {name} recovered (fp={prev_fp.get('fingerprint')})")
+            if not dry_run:
+                _record_error_resolved(name, prev_fp)
 
         if row.get("last_status") == "failed" and (
             last_alerted is None or (last_fin is not None and last_fin > last_alerted)
@@ -566,8 +682,23 @@ def check_and_heal_pipelines(dry_run: bool = False) -> List[Dict[str, Any]]:
         )
         f["run_url"] = log_info.get("run_url") or (os.getenv("TRIGGERED_RUN_URL") or "").strip()
         f["structured"] = structured
+        fp = _compute_error_fingerprint(
+            f["pipeline_name"],
+            structured["failed_step"],
+            structured["key_error"],
+        )
+        prev_fp = open_fps.get(f["pipeline_name"])
+        if prev_fp and prev_fp.get("fingerprint") == fp:
+            f["error_status"] = "recurring"
+            f["streak"] = int(prev_fp.get("streak") or 1) + 1
+            status_label = f"RECURRING (#{f['streak']})"
+        else:
+            f["error_status"] = "new"
+            f["streak"] = 1
+            status_label = "NEW ERROR"
+        f["fingerprint"] = fp
         print(
-            f"🤖 [Watchdog AI Summary] {f['pipeline_name']}:\n"
+            f"🤖 [Watchdog AI Summary] {f['pipeline_name']} [{status_label} | fp:{fp}]:\n"
             f"   - Failed Step: {structured['failed_step']}\n"
             f"   - Root Cause:  {structured['root_cause']}\n"
             f"   - Key Error:   {structured['key_error']}\n"
@@ -575,9 +706,18 @@ def check_and_heal_pipelines(dry_run: bool = False) -> List[Dict[str, Any]]:
             f"   - Fix:         {structured['recommended_fix']}"
         )
 
-    if unalerted_failures and not dry_run:
-        if _send_failure_summary_email(unalerted_failures):
+    if (unalerted_failures or resolved_pipelines) and not dry_run:
+        if _send_failure_summary_email(unalerted_failures, resolved=resolved_pipelines):
             for f in unalerted_failures:
+                _record_error_fingerprint(
+                    f["pipeline_name"],
+                    {
+                        "fingerprint": f.get("fingerprint"),
+                        "failed_step": (f.get("structured") or {}).get("failed_step"),
+                        "key_error": ((f.get("structured") or {}).get("key_error") or "")[:180],
+                        "streak": f.get("streak", 1),
+                    },
+                )
                 if f.get("from_db"):
                     supabase.table("pipeline_schedules").update(
                         {"last_alerted_at": now.isoformat(), "updated_at": now.isoformat()}
