@@ -120,6 +120,119 @@ def select_best_image_for_topic(topic_name: str, articles_list: List[Dict[str, A
     return ""
 
 
+def _merge_cluster_into(source: Dict[str, Any], target: Dict[str, Any]) -> None:
+    """Merge source topic cluster into target without duplicating article GUIDs."""
+    existing_guids = {a.get("guid") for a in target.get("articles", []) if a.get("guid")}
+    for a in source.get("articles", []):
+        g = a.get("guid")
+        if not g or g not in existing_guids:
+            target.setdefault("articles", []).append(a)
+            if g:
+                existing_guids.add(g)
+    target["article_count"] = len(target.get("articles", []))
+    if len(source.get("topic_name", "")) > len(target.get("topic_name", "")):
+        target["topic_name"] = source.get("topic_name")
+
+
+def llm_deduplicate_clusters(clusters: List[Dict[str, Any]], max_pairs: int = 20) -> List[Dict[str, Any]]:
+    """Use LLM in a single batched pass to merge semantically duplicate topic clusters."""
+    if len(clusters) < 2:
+        return clusters
+
+    candidate_pairs: List[Tuple[int, int]] = []
+    for i in range(len(clusters)):
+        tok_i = extract_significant_tokens(clusters[i].get("topic_name", "")) | {
+            k.lower() for k in (clusters[i].get("keywords") or []) if isinstance(k, str)
+        }
+        for j in range(i + 1, len(clusters)):
+            same_bucket = (
+                clusters[i].get("scope") == clusters[j].get("scope")
+                and clusters[i].get("pillar") == clusters[j].get("pillar")
+            )
+            tok_j = extract_significant_tokens(clusters[j].get("topic_name", "")) | {
+                k.lower() for k in (clusters[j].get("keywords") or []) if isinstance(k, str)
+            }
+            if len(tok_i & tok_j) >= 1 or same_bucket:
+                candidate_pairs.append((i, j))
+                if len(candidate_pairs) >= max_pairs:
+                    break
+        if len(candidate_pairs) >= max_pairs:
+            break
+
+    if not candidate_pairs:
+        return clusters
+
+    pairs_payload = [
+        {
+            "pair_id": idx,
+            "topic_a": clusters[i].get("topic_name", ""),
+            "summary_a": (clusters[i].get("summary") or "")[:140],
+            "topic_b": clusters[j].get("topic_name", ""),
+            "summary_b": (clusters[j].get("summary") or "")[:140],
+        }
+        for idx, (i, j) in enumerate(candidate_pairs)
+    ]
+
+    prompt = (
+        "You are a news editor deduplicating trending topics.\n"
+        "Inspect each candidate pair and identify ONLY pairs that report on the EXACT SAME real-world event or incident.\n"
+        "Do NOT merge topics that are merely in the same broad category (e.g. two different cricket matches or two different AI releases).\n\n"
+        f"CANDIDATE PAIRS:\n{json.dumps(pairs_payload, indent=1)}\n\n"
+        'Return ONLY a JSON array of integer "pair_id" values that should be merged, e.g. [0, 3] or [].'
+    )
+
+    try:
+        raw = llm_client.generate(
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.0,
+            max_tokens=300,
+        )
+        cleaned = re.sub(r"```(?:json)?", "", raw or "")
+        s, e = cleaned.find("["), cleaned.rfind("]")
+        if s == -1 or e == -1 or e <= s:
+            return clusters
+        merge_ids = json.loads(cleaned[s : e + 1])
+        if not isinstance(merge_ids, list) or not merge_ids:
+            return clusters
+
+        parent = list(range(len(clusters)))
+
+        def find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        merged_count = 0
+        for pid in merge_ids:
+            if isinstance(pid, int) and 0 <= pid < len(candidate_pairs):
+                i, j = candidate_pairs[pid]
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    low, high = min(ri, rj), max(ri, rj)
+                    parent[high] = low
+                    merged_count += 1
+
+        if merged_count == 0:
+            return clusters
+
+        groups: Dict[int, Dict[str, Any]] = {}
+        for idx, cl in enumerate(clusters):
+            root = find(idx)
+            if root not in groups:
+                groups[root] = cl
+            else:
+                logger.info(
+                    f"LLM semantic dedup: merging '{cl.get('topic_name')}' into '{groups[root].get('topic_name')}'"
+                )
+                _merge_cluster_into(cl, groups[root])
+
+        return list(groups.values())
+    except Exception as exc:
+        logger.warning(f"LLM semantic deduplication skipped due to error: {exc}")
+        return clusters
+
+
 def clean_and_parse_json(raw_text: str) -> Optional[List[Dict[str, Any]]]:
     """Robustly extracts and parses JSON array from LLM output, handling trailing commas and markdown fences."""
     if not raw_text:
@@ -320,7 +433,9 @@ Return ONLY a valid JSON array of objects with keys:
                         })
                         used_article_guids.add(a["guid"])
 
-            return [c for c in merged_clusters if c.get("articles") and len(c["articles"]) > 0]
+            merged_clusters = [c for c in merged_clusters if c.get("articles") and len(c["articles"]) > 0]
+            merged_clusters = llm_deduplicate_clusters(merged_clusters)
+            return merged_clusters
         else:
             logger.warning("Failed to parse JSON clusters from LLM. Falling back to rule-based fallback.")
     except Exception as e:
