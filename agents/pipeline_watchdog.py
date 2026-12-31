@@ -538,6 +538,16 @@ def check_and_heal_pipelines(dry_run: bool = False) -> List[Dict[str, Any]]:
     resolved_pipelines: List[Dict[str, Any]] = []
     open_fps = _load_open_error_fingerprints()
 
+    def _row_priority(r: Dict[str, Any]) -> tuple[int, str]:
+        pname = r.get("pipeline_name") or ""
+        if pname == "daily_newspaper" and (now_ist.hour > 7 or (now_ist.hour == 7 and now_ist.minute >= 35)):
+            return (0, pname)
+        if r.get("last_finished_at") is not None:
+            return (1, pname)
+        return (2, pname)
+
+    rows = sorted(rows, key=_row_priority)
+
     for row in rows:
         name = row["pipeline_name"]
         workflow_file = row["workflow_file"]
@@ -601,9 +611,10 @@ def check_and_heal_pipelines(dry_run: bool = False) -> List[Dict[str, Any]]:
             and last_start is not None
             and (now - last_start).total_seconds() < 3600
         )
+        cooldown_sec = expected_min * 60 if last_fin is None else max(1800, grace_min * 60)
         retrig_cooldown = (
             last_retrig is not None
-            and (now - last_retrig).total_seconds() < max(1800, grace_min * 60)
+            and (now - last_retrig).total_seconds() < cooldown_sec
         )
 
         action = "ok"
