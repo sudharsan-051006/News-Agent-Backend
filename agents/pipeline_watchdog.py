@@ -74,6 +74,34 @@ def record_pipeline_finish(
         print(f"⚠️ [Watchdog] Could not record finish for {pipeline_name}: {exc}")
 
 
+def is_daily_quota_met(pipeline_name: str) -> tuple[bool, int, int]:
+    """Check if a pipeline already met its IST daily_quota in pipeline_run_logs."""
+    try:
+        now_ist = datetime.now(timezone.utc).astimezone(IST_TZ)
+        start_of_day_ist_utc = now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        sched = (
+            supabase.table("pipeline_schedules")
+            .select("daily_quota")
+            .eq("pipeline_name", pipeline_name)
+            .limit(1)
+            .execute()
+        )
+        quota = int((sched.data or [{}])[0].get("daily_quota") or 1)
+        logs = (
+            supabase.table("pipeline_run_logs")
+            .select("id")
+            .eq("pipeline_name", pipeline_name)
+            .eq("status", "success")
+            .gte("created_at", start_of_day_ist_utc.isoformat())
+            .execute()
+        )
+        done = len(logs.data or [])
+        return (done >= quota, done, quota)
+    except Exception as exc:
+        print(f"⚠️ [Watchdog] Could not check daily quota for {pipeline_name}: {exc}")
+        return (False, 0, 1)
+
+
 def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
     if not ts:
         return None
