@@ -102,6 +102,17 @@ def is_daily_quota_met(pipeline_name: str) -> tuple[bool, int, int]:
         return (False, 0, 1)
 
 
+def should_skip_scheduled_run(pipeline_name: str, force: bool = False) -> bool:
+    """Return True if this is a GitHub `schedule` run whose daily_quota is already met."""
+    if force or os.getenv("GITHUB_EVENT_NAME") != "schedule":
+        return False
+    quota_met, done_today, daily_quota = is_daily_quota_met(pipeline_name)
+    if quota_met:
+        print(f"⏭️ [{pipeline_name}] Daily quota already met today ({done_today}/{daily_quota}). Skipping scheduled run.")
+        return True
+    return False
+
+
 def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
     if not ts:
         return None

@@ -244,7 +244,7 @@ def run_daily_newspapers(test_email: str | None = None, skip_email: bool = False
 
 if __name__ == "__main__":
     import time as _time
-    from agents.pipeline_watchdog import is_daily_quota_met, record_pipeline_finish, record_pipeline_start
+    from agents.pipeline_watchdog import record_pipeline_finish, record_pipeline_start, should_skip_scheduled_run
 
     parser = argparse.ArgumentParser(description="Run Daily 3-Page Personalized Newspaper Agent")
     parser.add_argument("--test-email", type=str, default=None, help="Run only for one email address")
@@ -252,17 +252,8 @@ if __name__ == "__main__":
     parser.add_argument("--force", action="store_true", help="Run even if daily quota was already met today")
     args = parser.parse_args()
 
-    is_manual_or_test = bool(
-        args.test_email
-        or args.skip_email
-        or args.force
-        or os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
-    )
-    if not is_manual_or_test:
-        quota_met, done_today, daily_quota = is_daily_quota_met("daily_newspaper")
-        if quota_met:
-            print(f"⏭️ [Daily Newspaper] Daily quota already met today ({done_today}/{daily_quota}). Skipping scheduled run.")
-            sys.exit(0)
+    if should_skip_scheduled_run("daily_newspaper", force=bool(args.test_email or args.skip_email or args.force)):
+        sys.exit(0)
 
     _t0 = _time.time()
     record_pipeline_start("daily_newspaper")

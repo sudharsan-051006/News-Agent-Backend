@@ -153,7 +153,10 @@ def main():
 
 
 if __name__ == "__main__":
-    from agents.pipeline_watchdog import record_pipeline_finish, record_pipeline_start
+    from agents.pipeline_watchdog import record_pipeline_finish, record_pipeline_start, should_skip_scheduled_run
+
+    if should_skip_scheduled_run("hourly_shorts", force="--force" in sys.argv):
+        sys.exit(0)
 
     _t0 = time.time()
     record_pipeline_start("hourly_shorts")

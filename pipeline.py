@@ -429,7 +429,10 @@ def run_pipeline():
 
 if __name__ == "__main__":
     import time as _time
-    from agents.pipeline_watchdog import record_pipeline_finish, record_pipeline_start
+    from agents.pipeline_watchdog import record_pipeline_finish, record_pipeline_start, should_skip_scheduled_run
+
+    if should_skip_scheduled_run("news_pipeline", force=TEST_MODE):
+        sys.exit(0)
 
     _t0 = _time.time()
     record_pipeline_start("news_pipeline")

@@ -127,4 +127,8 @@ def main():
 
 
 if __name__ == "__main__":
+    from agents.pipeline_watchdog import should_skip_scheduled_run
+
+    if should_skip_scheduled_run("broadcast_videos"):
+        sys.exit(0)
     main()
